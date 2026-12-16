@@ -965,6 +965,27 @@ size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b
     return n;
 }
 
+server_tokens::prompt_hash server_tokens::get_hash() const {
+    std::string buf;
+    const auto append = [&buf](const void * data, size_t len) {
+        buf.append((const char *) data, len);
+    };
+
+    // the size first, so the media fields cannot pass for tokens
+    const uint64_t n_tokens = tokens.size();
+    append(&n_tokens, sizeof(n_tokens));
+    append(tokens.data(), tokens.size() * sizeof(llama_token));
+
+    for (const auto & [idx, chunk] : map_idx_to_media) {
+        const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
+        const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
+        append(fields, sizeof(fields));
+        append(id.data(), id.size());
+    }
+
+    return hash_sha256(buf.data(), buf.size());
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {

@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import signal
 import subprocess
 import os
 import io
@@ -127,6 +128,9 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_disk: str | None = None
+    cache_disk_max_size: int | None = None
+    cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     no_kv_unified_preempt: bool = False
@@ -317,6 +321,12 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
+        if self.cache_disk_max_size is not None:
+            server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
+        if self.cache_disk_min_tokens is not None:
+            server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
@@ -401,16 +411,7 @@ class ServerProcess:
         if self in server_instances:
             server_instances.remove(self)
         if self.process:
-            print(f"Stopping server with pid={self.process.pid}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                print(f"Server pid={self.process.pid} did not terminate in time, killing")
-                self.process.kill()
-                self.process.wait(timeout=5)
-            except Exception as e:
-                print(f"Error waiting for server: {e}")
+            terminate_process(self.process, ctrl_break=self.share_console)
             self.process = None
         if hasattr(self, '_log') and self._log != sys.stdout:
             self._log.close()
@@ -576,6 +577,24 @@ class ServerProcess:
 
 
 server_instances: Set[ServerProcess] = set()
+
+
+def terminate_process(process: subprocess.Popen, ctrl_break: bool = False) -> None:
+    print(f"Stopping server with pid={process.pid}")
+    # terminate() kills the process on Windows, the console event lets the server shut down cleanly
+    if sys.platform == "win32" and ctrl_break:
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        print(f"Server pid={process.pid} did not terminate in time, killing")
+        process.kill()
+        process.wait(timeout=5)
+    except Exception as e:
+        print(f"Error waiting for server: {e}")
+
 
 # tiny decision models for the /v1/systemone tests, by decision type, see ServerPreset.tinydecision()
 TINY_DECISION_MODELS = {

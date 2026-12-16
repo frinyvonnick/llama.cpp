@@ -171,6 +171,7 @@ struct server_tokens {
     static constexpr size_t hash_block_size = 64;
 
     using prefix_hash = std::array<uint8_t, 32>; // SHA-256
+    using prompt_hash = std::array<uint8_t, 32>; // SHA-256
 
 private: // disallow accessing these members directly, risking out-of-sync
 
@@ -281,6 +282,9 @@ public:
     // lower bound of get_common_prefix(), b is known only by its prefix hashes
     // the result is less than one block plus one media chunk below the exact value
     size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
+
+    // hash of the text tokens and the media ids
+    prompt_hash get_hash() const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -524,6 +528,25 @@ struct server_slot_stats {
     }
 
     json to_json() const;
+};
+
+// for /metrics, the counters restart when the model is loaded again after sleeping
+struct server_prompt_cache_disk_stats {
+    uint64_t n_saves      = 0; // files written
+    uint64_t n_loads      = 0; // files read
+    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+
+    uint64_t n_skips_lora       = 0;
+    uint64_t n_skips_min_tokens = 0;
+    uint64_t n_skips_quota      = 0;
+    uint64_t size_saved   = 0; // in bytes
+    uint64_t size_loaded  = 0; // in bytes
+    uint64_t t_save       = 0; // in microseconds
+    uint64_t t_load       = 0; // in microseconds
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
 };
 
 // shared between server_context_impl and server_task_result_*
