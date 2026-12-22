@@ -388,6 +388,41 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    // --mtp-device: default, one device, refusals
+    // refusals come from parse_device_list (std::invalid_argument), as for -mmdev;
+    // common_params_parse turns them into false
+    {
+        common_params mtp_params;
+        assert(mtp_params.mtp_device == nullptr);
+
+        // one device sets the field; needs a visible non-CPU device,
+        // CPU-only runs (CUDA_VISIBLE_DEVICES="") skip the positive case
+        std::string mtp_dev;
+        ggml_backend_load_all();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                mtp_dev = ggml_backend_dev_name(dev);
+                break;
+            }
+        }
+        if (!mtp_dev.empty()) {
+            argv = {"binary_name", "--mtp-device", mtp_dev};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_params, LLAMA_EXAMPLE_SERVER));
+            assert(mtp_params.mtp_device != nullptr);
+        } else {
+            printf("test-arg-parser: skip --mtp-device positive case (no GPU device visible)\n");
+        }
+
+        // several devices: refused
+        argv = {"binary_name", "--mtp-device", "CUDA0,CUDA1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_params, LLAMA_EXAMPLE_SERVER));
+
+        // unknown device: refused
+        argv = {"binary_name", "--mtp-device", "NOT_A_DEVICE"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_params, LLAMA_EXAMPLE_SERVER));
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");

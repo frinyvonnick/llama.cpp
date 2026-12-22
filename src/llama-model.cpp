@@ -2046,6 +2046,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int i_gpu_start = std::max(n_layer_weights + 1 - n_gpu_layers, 0);
     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_weights + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
+        // the MTP draft block follows --mtp-device: weights, KV cache and indexer
+        if (params.mtp_device != nullptr && il >= hparams.n_layer() && il < n_layer_all) {
+            LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s (mtp_device)\n", il, ggml_backend_dev_name(params.mtp_device));
+            return {params.mtp_device, &pimpl->gpu_buft_list.at(params.mtp_device)};
+        }
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         const int  ir     = layer_rank[il];
         if (ir < i_gpu_start || (ir - i_gpu_start) >= act_gpu_layers) {
@@ -2057,6 +2062,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
+
+    // --mtp-device: place the MTP draft block (blk n_layer) on its own device
+    if (params.mtp_device != nullptr) {
+        if (hparams.n_layer_nextn == 0) {
+            LLAMA_LOG_WARN("load_tensors: mtp_device ignored: the model has no MTP block\n");
+        } else if (!std::any_of(devices.begin(), devices.end(),
+                [&](const auto & d) { return d.dev == params.mtp_device; })) {
+            throw std::invalid_argument("mtp device is not in the device list (-d)");
+        }
+    }
 
     // assign the input layer
     // there is very little benefit to offloading the input layer, so always keep it on the CPU
@@ -3906,6 +3921,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.mtp_device                  =*/ nullptr,
     };
 
     return result;

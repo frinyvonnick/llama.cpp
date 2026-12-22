@@ -371,6 +371,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        ggml_backend_dev_t   mtp_device;      // device for the built-in MTP draft block; nullptr: follows --device (default: llama_model_default_params)
     };
 
     struct llama_sampler_seq_config {
