@@ -31,6 +31,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -145,6 +146,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_SUSPENDED,  // kv-unified pool full: the KV of the sequence is parked in RAM, the task stays in the slot
 };
 
 struct server_slot; // forward declaration
@@ -398,6 +400,80 @@ struct server_slot {
         prompt.clear();
     }
 
+    // pause of the slot when the unified KV pool is full: the whole sequence state (base, SWA and recurrent)
+    // goes to a buffer private to the slot, its cells are freed, the task keeps all its other state
+    // (sampler, generated text, what was already sent), so nothing is replayed to the client on resume
+    std::vector<uint8_t> susp_data;
+    slot_state           susp_state = SLOT_STATE_IDLE;
+
+    // number of cells of the unified pool held by this slot
+    // a slot that starts a task keeps the cells of its previous prompt until its start has run, and the start can be
+    // skipped for this step (the batch is full): all of them count
+    int32_t n_cells_held() const {
+        return state == SLOT_STATE_SUSPENDED ? 0 : prompt.n_tokens();
+    }
+
+    // returns false if the state could not be saved, the slot is then untouched and `why` says it for the client
+    // `room` is what the RAM cap of the paused slots still allows, in bytes: above it nothing is put in RAM
+    bool suspend(size_t room, int32_t cap_mib, std::string & why) {
+        GGML_ASSERT(state == SLOT_STATE_GENERATING || state == SLOT_STATE_PROCESSING_PROMPT);
+
+        const size_t size = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (size == 0) { // the size is 0 when the state cannot be written: nothing would be parked
+            SLT_ERR(*this, "%s", "the sequence state has a size of 0, the slot cannot be suspended\n");
+            why = "the request cannot be paused while the KV cache is full: its state cannot be saved";
+            return false;
+        }
+        if (size > room) {
+            why = string_format("the request cannot be paused while the KV cache is full: it needs %.3f MiB of RAM and the cap of "
+                    "the paused requests (--kv-suspend-ram-mib %d) leaves %.3f MiB",
+                    size / (1024.0 * 1024.0), cap_mib, room / (1024.0 * 1024.0));
+            SLT_ERR(*this, "%s\n", why.c_str());
+            return false;
+        }
+        try {
+            susp_data.resize(size);
+        } catch (const std::bad_alloc &) {
+            std::vector<uint8_t>().swap(susp_data);
+            SLT_ERR(*this, "failed to allocate %.3f MiB to suspend the slot\n", size / (1024.0 * 1024.0));
+            why = "not enough memory to pause the request while the KV cache is full";
+            return false;
+        }
+
+        if (llama_state_seq_get_data_ext(ctx_tgt, susp_data.data(), size, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
+            std::vector<uint8_t>().swap(susp_data);
+            SLT_ERR(*this, "%s", "failed to save the sequence state to suspend the slot\n");
+            why = "the request cannot be paused while the KV cache is full: its state cannot be saved";
+            return false;
+        }
+
+        mem.seq_rm(id, -1, -1);
+
+        susp_state = state;
+        state      = SLOT_STATE_SUSPENDED;
+
+        return true;
+    }
+
+    // restores the cells, the caller made sure the pool has enough free cells
+    // returns false if the state could not be restored, the caller must then release the slot
+    bool resume() {
+        GGML_ASSERT(state == SLOT_STATE_SUSPENDED);
+
+        const size_t size = susp_data.size();
+        const bool   ok   = llama_state_seq_set_data_ext(ctx_tgt, susp_data.data(), size, id, 0) == size;
+        std::vector<uint8_t>().swap(susp_data);
+
+        if (!ok) {
+            SLT_ERR(*this, "%s", "failed to restore the sequence state of the suspended slot\n");
+            return false;
+        }
+
+        state = susp_state;
+
+        return true;
+    }
+
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
@@ -458,6 +534,8 @@ struct server_slot {
 
         task_prev = std::move(task);
         task.reset();
+
+        std::vector<uint8_t>().swap(susp_data);
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
@@ -679,7 +757,13 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            const bool was_suspended = state == SLOT_STATE_SUSPENDED;
+
             state = SLOT_STATE_IDLE;
+
+            if (was_suspended) {
+                prompt_clear();
+            }
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -1133,6 +1217,25 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // kv-unified admission, see kv_plan_step()
+    std::vector<int32_t> kv_allow;           // cells each slot may take in this step, by slot id
+    int32_t              kv_n_deferred = 0;  // slots left out of the batch for lack of cells
+    bool                 kv_unbounded  = false;
+    int32_t              kv_held_at_plan = 0; // cells held by all slots when the plan was made
+    std::vector<server_slot *> kv_resume;    // suspended slots to restore at the end of pre_decode()
+
+    // what the pauses cost, reported by kv_report()
+    struct {
+        int64_t n_pause = 0;
+        int64_t n_resume = 0;
+        int64_t n_fail = 0;
+        int64_t t_pause_us = 0;
+        int64_t t_pause_max_us = 0;
+        int64_t t_resume_us = 0;
+        int64_t t_resume_max_us = 0;
+        int64_t t_report_us = 0;
+    } kv_stats;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1683,6 +1786,9 @@ private:
         });
 
         metrics.init();
+
+        kv_stats.t_report_us = ggml_time_us();
+        kv_log_startup();
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -3401,7 +3507,8 @@ private:
 
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            // a suspended slot holds no cell of the pool: the error of the decode does not concern it
+            if (slot.is_processing() && slot.state != SLOT_STATE_SUSPENDED) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 slot.release();
             }
@@ -3545,6 +3652,7 @@ private:
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
+            kv_report();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3793,6 +3901,8 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
+        kv_plan_step();
+
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
@@ -3807,6 +3917,11 @@ private:
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
+            }
+
+            // no cell left in the unified pool for its next token: it keeps its KV and waits for the next batch
+            if (kv_allow[slot.id] <= 0) {
+                return;
             }
 
             // check if we can batch this slot with the previous one
@@ -3951,6 +4066,11 @@ private:
                     return;
                 }
 
+                // parked in RAM, it comes back through kv_plan_step()
+                if (slot.state == SLOT_STATE_SUSPENDED) {
+                    return;
+                }
+
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
@@ -3970,6 +4090,14 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    // cells of the unified pool this slot may take in this batch, a prompt that cannot be split needs all of them
+                    const int32_t n_cells_allowed = kv_allow[slot.id];
+                    // a task that starts goes through its start without a cell, to trim its previous prompt: no token is added
+                    const bool is_starting = slot.state == SLOT_STATE_STARTED && slot.can_split();
+                    if ((n_cells_allowed <= 0 && !is_starting) || (!slot.can_split() && n_cells_allowed < slot.task->n_tokens())) {
+                        return;
+                    }
+
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
@@ -4277,6 +4405,12 @@ private:
                         }
                     } // end of SLOT_STATE_STARTED
 
+                    // started without a cell: the previous prompt is trimmed, the prompt is processed once cells are granted
+                    if (n_cells_allowed <= 0) {
+                        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                        return;
+                    }
+
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
                         // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
@@ -4402,7 +4536,8 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
+                           batch.size() - n_tokens_prev < n_cells_allowed) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4542,6 +4677,405 @@ private:
                 }
             });
         }
+
+        // the cells of the suspended slots that fit come back; they were reserved in the plan
+        for (auto * slot : kv_resume) {
+            if (slot->state != SLOT_STATE_SUSPENDED) {
+                continue; // released in the meantime
+            }
+
+            const int32_t n_cells = slot->prompt.n_tokens();
+            const int64_t t_start = ggml_time_us();
+
+            if (!slot->resume()) {
+                send_error(*slot, "failed to resume the request after the KV cache pause", ERROR_TYPE_SERVER);
+                slot->release();
+                kv_stats.n_fail++;
+                continue;
+            }
+
+            const int64_t t_us = ggml_time_us() - t_start;
+            kv_stats.n_resume++;
+            kv_stats.t_resume_us += t_us;
+            kv_stats.t_resume_max_us = std::max(kv_stats.t_resume_max_us, t_us);
+
+            SLT_INF(*slot, "resumed after a KV cache pause, %d tokens restored in %.2f ms\n", n_cells, t_us / 1000.0);
+            SLT_DBG(*slot, "%s", "__TEST_TAG_SLOT_RESUMED__\n");
+        }
+
+        // nothing can move although tasks wait for cells: the engine decides as it always did
+        if (kv_n_deferred > 0 && batch.size() == 0 && kv_resume.empty() && !kv_unbounded) {
+            // a start of this step gave cells back after the plan was made: the next step counts them
+            if (kv_cells_held() < kv_held_at_plan) {
+                return;
+            }
+
+            // a task that holds cells without moving, behind the one that waits for them: it is parked, and the plan is
+            // made again
+            if (server_slot * victim = kv_pick_victim()) {
+                kv_pause(*victim);
+                pre_decode();
+                return;
+            }
+
+            // the oldest task is paused and does not fit although nothing else could free cells: it would wait for ever
+            server_slot * oldest = nullptr;
+            for (auto & slot : slots) {
+                if (kv_is_scheduled(slot) && (!oldest || slot.task->id < oldest->task->id)) {
+                    oldest = &slot;
+                }
+            }
+            if (oldest && oldest->state == SLOT_STATE_SUSPENDED) {
+                SLT_ERR(*oldest, "suspended slot of %d tokens does not fit the pool\n", oldest->prompt.n_tokens());
+                send_error(*oldest, "the request cannot resume after the KV cache pause: not enough free cells", ERROR_TYPE_SERVER);
+                oldest->release();
+                kv_stats.n_fail++;
+                return;
+            }
+
+            SRV_WRN("%s", "KV cache pool full and no task can move, falling back to the engine\n");
+
+            struct unbound_guard {
+                bool & flag;
+                explicit unbound_guard(bool & f) : flag(f) { flag = true; }
+                ~unbound_guard() { flag = false; }
+            } guard(kv_unbounded);
+
+            pre_decode();
+        }
+    }
+
+    // a slot whose task goes through the shared batch and counts in the unified pool admission
+    static bool kv_is_scheduled(const server_slot & slot) {
+        return slot.is_processing()
+            && slot.task
+            && slot.task->type != SERVER_TASK_TYPE_TTS
+            && slot.task->type != SERVER_TASK_TYPE_REALTIME
+            && !slot.audio_stream
+            && slot.state != SLOT_STATE_WAIT_OTHER;
+    }
+
+    // bytes held in RAM by the paused slots
+    size_t kv_susp_bytes() const {
+        size_t n = 0;
+        for (const auto & slot : slots) {
+            n += slot.susp_data.size();
+        }
+        return n;
+    }
+
+    int32_t kv_cells_held() const {
+        int32_t n = 0;
+        for (const auto & slot : slots) {
+            n += slot.n_cells_held();
+        }
+        return n;
+    }
+
+    int32_t kv_n_suspended() const {
+        int32_t n = 0;
+        for (const auto & slot : slots) {
+            n += slot.state == SLOT_STATE_SUSPENDED ? 1 : 0;
+        }
+        return n;
+    }
+
+    // one line at startup to say whether the protection against a full unified pool is on
+    void kv_log_startup() {
+        if (!params_base.kv_unified) {
+            SRV_INF("%s", "kv-suspend: INACTIVE (needs --kv-unified), a full KV cache pool is left to the engine\n");
+        } else if (spec) {
+            SRV_INF("%s", "kv-suspend: INACTIVE (speculative decoding is on), a full KV cache pool is left to the engine\n");
+        } else if (params_base.kv_suspend_ram_mib < 0) {
+            SRV_INF("kv-suspend: active, pool of %d cells, admission margin %d cells, RAM cap of the paused requests: no limit\n",
+                    (int) llama_n_ctx(ctx_tgt), (int) llama_n_batch(ctx_tgt));
+        } else {
+            SRV_INF("kv-suspend: active, pool of %d cells, admission margin %d cells, RAM cap of the paused requests: %d MiB (--kv-suspend-ram-mib)\n",
+                    (int) llama_n_ctx(ctx_tgt), (int) llama_n_batch(ctx_tgt), params_base.kv_suspend_ram_mib);
+        }
+    }
+
+    // summary of the pauses: every 10 s while some request is paused, and when the last one is back
+    void kv_report() {
+        const int64_t n_events = kv_stats.n_pause + kv_stats.n_resume + kv_stats.n_fail;
+        const int32_t n_susp   = kv_n_suspended();
+        if (n_events == 0 && n_susp == 0) {
+            return;
+        }
+
+        const int64_t t_now = ggml_time_us();
+        if (n_susp > 0 && t_now - kv_stats.t_report_us < 10*1000*1000) {
+            return;
+        }
+
+        const double mib = 1.0 / (1024.0 * 1024.0);
+        SRV_INF("kv-suspend summary: %d paused now, %.3f MiB held in RAM; since the last summary: "
+                "%" PRId64 " pauses (avg %.2f ms, max %.2f ms), %" PRId64 " resumes (avg %.2f ms, max %.2f ms), %" PRId64 " failed\n",
+                n_susp, kv_susp_bytes() * mib,
+                kv_stats.n_pause,  kv_stats.n_pause  ? kv_stats.t_pause_us  / 1000.0 / kv_stats.n_pause  : 0.0, kv_stats.t_pause_max_us  / 1000.0,
+                kv_stats.n_resume, kv_stats.n_resume ? kv_stats.t_resume_us / 1000.0 / kv_stats.n_resume : 0.0, kv_stats.t_resume_max_us / 1000.0,
+                kv_stats.n_fail);
+
+        kv_stats = {};
+        kv_stats.t_report_us = t_now;
+    }
+
+    enum kv_plan_result {
+        KV_PLAN_OK,        // every task in generation has its cell
+        KV_PLAN_NEED_ROOM, // a task in generation has no cell for its next token
+    };
+
+    // kv-unified admission. The slots share one pool of cells, so the tasks in progress can fill it and the engine then
+    // refuses the whole batch, for every one of them. The cells are counted here instead (one per token held by a slot,
+    // a safe overestimate when children of a task share their prefix), the way vLLM does:
+    // - a task in generation gets one cell for its next token, nothing holds it back. When one has none, the task in
+    //   progress that arrived last is paused at once (its KV goes to RAM, its cells to the pool), and so on until the
+    //   others fit. The oldest task in progress is never paused.
+    // - the margin of `n_batch` cells only concerns admission: a task that starts (STARTED to PROCESSING_PROMPT) and the
+    //   resume of a paused one take what is left once the generating tasks have their cell, and leave the margin. The
+    //   oldest task may take everything so that it always moves on. A task already in its prompt takes what is free,
+    //   and when it gets nothing, the task that arrived last is paused, as for a task in generation. Tasks are served in
+    //   arrival order
+    //   (task id), a paused task that does not fit yet holds back the admission of the newer ones.
+    void kv_plan_step() {
+        kv_allow.assign(slots.size(), std::numeric_limits<int32_t>::max());
+        kv_n_deferred = 0;
+        kv_resume.clear();
+
+        if (!params_base.kv_unified || spec || kv_unbounded) {
+            return;
+        }
+
+        bool idle_reclaimed = false;
+
+        for (;;) {
+            const kv_plan_result res = kv_plan_run();
+
+            if (res == KV_PLAN_OK && kv_n_deferred == 0) {
+                return;
+            }
+
+            // idle slots keep their cells for a later reuse: under pressure they are the first to give them back
+            if (!idle_reclaimed) {
+                idle_reclaimed = true;
+                if (kv_reclaim_idle()) {
+                    continue;
+                }
+            }
+
+            if (res == KV_PLAN_OK) {
+                return; // the admission waits for the next batch, nobody is short of a cell
+            }
+
+            server_slot * victim = kv_pick_victim();
+            if (!victim) {
+                // the oldest task in progress holds the pool alone: the engine decides as it always did
+                SRV_WRN("%s", "KV cache pool full and no task can be paused, falling back to the engine\n");
+                kv_allow.assign(slots.size(), std::numeric_limits<int32_t>::max());
+                kv_n_deferred = 0;
+                kv_resume.clear();
+                return;
+            }
+
+            kv_pause(*victim);
+        }
+    }
+
+    kv_plan_result kv_plan_run() {
+        kv_allow.assign(slots.size(), 0);
+        kv_n_deferred = 0;
+        kv_resume.clear();
+
+        std::vector<server_slot *> order;
+        int32_t n_free = llama_n_ctx(ctx_tgt);
+        for (auto & slot : slots) {
+            n_free -= slot.n_cells_held();
+            if (kv_is_scheduled(slot)) {
+                order.push_back(&slot);
+            }
+        }
+        kv_held_at_plan = llama_n_ctx(ctx_tgt) - n_free;
+        n_free = std::max(n_free, 0);
+
+        std::sort(order.begin(), order.end(), [](const server_slot * a, const server_slot * b) {
+            return a->task->id < b->task->id;
+        });
+
+        const int32_t n_batch = llama_n_batch(ctx_tgt);
+
+        // 1. the tasks in generation: one cell each for the next token, no margin
+        bool need_room = false;
+        for (auto * slot : order) {
+            if (slot->state != SLOT_STATE_GENERATING) {
+                continue;
+            }
+            if (n_free >= 1) {
+                kv_allow[slot->id] = 1;
+                n_free--;
+            } else {
+                need_room = true;
+            }
+        }
+        if (need_room) {
+            return KV_PLAN_NEED_ROOM;
+        }
+
+        // 2. admission, in arrival order: prefill of the tasks that have not started to generate, and resume of the paused
+        bool blocked = false;
+        for (size_t i = 0; i < order.size(); i++) {
+            server_slot & slot = *order[i];
+
+            if (slot.state == SLOT_STATE_GENERATING) {
+                continue;
+            }
+
+            // the margin only concerns admission (a task that starts, a paused one that resumes): the oldest task may
+            // use the whole pool, and a task already in its prompt takes what is free (an older paused task that does
+            // not fit yet still goes first)
+            const bool admitted = slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            const int32_t n_avail = blocked ? 0 : (i == 0 || admitted ? n_free : n_free - n_batch);
+
+            if (slot.state == SLOT_STATE_SUSPENDED) {
+                const int32_t n_cells = slot.prompt.n_tokens();
+
+                if (n_avail <= n_cells) { // the cells and one more for the next token
+                    blocked = true; // the newer tasks do not take its place
+                    kv_n_deferred++;
+                    continue;
+                }
+
+                // the cells are restored at the end of pre_decode(), once the new tasks have dropped the cells of
+                // their previous prompt, and the slot joins the batch of the next step
+                // the cell of its next token is reserved too
+                kv_resume.push_back(&slot);
+                n_free -= n_cells + 1;
+                continue;
+            }
+
+            int32_t n_want = std::max(1, slot.task->n_tokens() - (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0));
+            if (slot.can_split()) {
+                n_want = std::min(n_want, n_batch);
+            }
+
+            int32_t n_take = std::min(n_want, std::max(n_avail, 0));
+            if (n_take < n_want && !slot.can_split()) {
+                n_take = 0;
+            }
+
+            kv_allow[slot.id] = n_take;
+            n_free -= n_take;
+
+            // a task that starts goes through its start even without a cell (pre_decode() trims its previous prompt and
+            // adds no token): that is progress, it is not waiting for cells
+            const bool is_starting = slot.state == SLOT_STATE_STARTED && slot.can_split();
+            if (n_take == 0 && !is_starting) {
+                // the oldest task has no margin to leave, and a task already in its prompt is not an admission: when
+                // either gets no cell, an allocation failed, as for a task in generation, and the task in progress that
+                // arrived last is paused for it. A task that waits for an older paused one has had no allocation to fail,
+                // nor one that has no cell to give back (nobody to pause: it waits for the next step like a starting one)
+                if (i == 0 || (admitted && !blocked && kv_pick_victim())) {
+                    return KV_PLAN_NEED_ROOM;
+                }
+                kv_n_deferred++;
+            }
+        }
+
+        return KV_PLAN_OK;
+    }
+
+    // returns true if some cells were freed
+    bool kv_reclaim_idle() {
+        bool freed = false;
+
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                continue;
+            }
+
+            SLT_INF(slot, "freeing the %d cells of an idle slot, the pool is full\n", slot.prompt.n_tokens());
+
+            if (params_base.cache_idle_slots && prompt_cache && slot.prompt_save(*prompt_cache)) {
+                SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                prompt_cache->update();
+            }
+
+            slot.prompt_clear();
+            freed = true;
+        }
+
+        return freed;
+    }
+
+    // The task in progress that holds cells and arrived last, which may be paused: never the oldest one (a paused task
+    // may be it: the tasks that hold the cells it needs come after it), nor a task with children or a parent, nor a
+    // multimodal one. A task that has not started its prompt has no state worth parking: kv_pause() drops its cells.
+    // nullptr when there is none.
+    server_slot * kv_pick_victim() {
+        int oldest_id = std::numeric_limits<int>::max();
+        for (auto & slot : slots) {
+            if (kv_is_scheduled(slot)) {
+                oldest_id = std::min(oldest_id, slot.task->id);
+            }
+        }
+
+        server_slot * victim = nullptr;
+        for (auto & slot : slots) {
+            const bool can_park = (slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_PROCESSING_PROMPT
+                                   || slot.state == SLOT_STATE_STARTED)
+                && kv_is_scheduled(slot)
+                && slot.task->id != oldest_id
+                && !slot.task->is_parent() && !slot.task->is_child()
+                && !slot.prompt.tokens.has_mtmd
+                && slot.n_cells_held() > 0;
+
+            if (can_park && (!victim || slot.task->id > victim->task->id)) {
+                victim = &slot;
+            }
+        }
+
+        return victim;
+    }
+
+    // Parks the slot: its KV goes to RAM, its cells go back to the pool, and kv_plan_step() resumes it once there is
+    // room. If the RAM cap of the paused requests would be exceeded, or the memory cannot be had, only this request
+    // fails, nothing is put in RAM and its cells are freed all the same.
+    void kv_pause(server_slot & victim) {
+        const int32_t n_cells = victim.n_cells_held();
+
+        // its task has not started its prompt: the cells are a prompt kept from before, they go back to the pool and
+        // the task starts again from what is left
+        if (victim.state == SLOT_STATE_STARTED) {
+            SLT_INF(victim, "KV cache pool full, the %d cells of the previous prompt are dropped before the start\n", n_cells);
+            victim.prompt_clear();
+            return;
+        }
+
+        size_t room = std::numeric_limits<size_t>::max();
+        if (params_base.kv_suspend_ram_mib >= 0) {
+            const size_t cap  = (size_t) params_base.kv_suspend_ram_mib * 1024 * 1024;
+            const size_t held = kv_susp_bytes();
+            room = cap > held ? cap - held : 0;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        std::string   why;
+
+        if (!victim.suspend(room, params_base.kv_suspend_ram_mib, why)) {
+            send_error(victim, why, ERROR_TYPE_SERVER);
+            victim.release();
+            victim.prompt_clear();
+            kv_stats.n_fail++;
+            return;
+        }
+
+        const int64_t t_us = ggml_time_us() - t_start;
+        kv_stats.n_pause++;
+        kv_stats.t_pause_us += t_us;
+        kv_stats.t_pause_max_us = std::max(kv_stats.t_pause_max_us, t_us);
+
+        SLT_INF(victim, "suspended: KV cache pool full, %d tokens parked in RAM (%.3f MiB) in %.2f ms\n",
+                n_cells, victim.susp_data.size() / (1024.0 * 1024.0), t_us / 1000.0);
+        SLT_DBG(victim, "%s", "__TEST_TAG_SLOT_SUSPENDED__\n");
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -4673,7 +5207,8 @@ private:
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
 
                     for (auto & slot : slots) {
-                        if (slot.is_processing()) {
+                        // a suspended slot holds no cell of the pool: it did not cause the refusal and keeps its parked state
+                        if (slot.is_processing() && slot.state != SLOT_STATE_SUSPENDED) {
                             send_error(slot, err);
                             slot.release();
 

@@ -1705,6 +1705,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--kv-suspend-ram-mib"}, "N",
+        string_format("set the maximum RAM in MiB held in all by the requests paused when the unified KV cache is full "
+            "(default: %d, -1 - no limit, 0 - never pause: the request that would be paused fails alone)", params.kv_suspend_ram_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("--kv-suspend-ram-mib must be -1 (no limit), 0 or more");
+            }
+            params.kv_suspend_ram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SUSPEND_RAM_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
