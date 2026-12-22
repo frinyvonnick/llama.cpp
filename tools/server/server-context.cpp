@@ -3522,6 +3522,40 @@ private:
         }
     }
 
+    // order in which pending prompts are added to the batch: smallest remaining prompt first, so that
+    // a short request is not starved while a lower-numbered slot processes a long prompt.
+    // a new task counts only the part of its prompt that the slot does not hold yet (cached prefix);
+    // children after their parents (as iterate(slots) does), idle slots last (skipped by the caller)
+    std::vector<server_slot *> slots_by_remaining_prompt() {
+        std::vector<std::pair<std::pair<int, int64_t>, server_slot *>> keyed;
+        keyed.reserve(slots.size());
+        for (auto & s : slots) {
+            std::pair<int, int64_t> key = { 2, 0 };
+            if (s.is_processing()) {
+                int64_t remaining = INT64_MAX;
+                if (s.state == SLOT_STATE_STARTED) {
+                    remaining = s.task->n_tokens();
+                    if (s.task->params.cache_prompt && !s.task->is_stateless()) {
+                        remaining -= (int64_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
+                    }
+                } else if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    remaining = (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens();
+                } else if (s.state == SLOT_STATE_PREEMPTED) {
+                    remaining = (int64_t) s.preempt_tokens.size() - (int64_t) s.prompt.n_tokens();
+                }
+                key = { s.task->is_child() ? 1 : 0, remaining };
+            }
+            keyed.push_back({ key, &s });
+        }
+        std::stable_sort(keyed.begin(), keyed.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::vector<server_slot *> res;
+        res.reserve(keyed.size());
+        for (auto & k : keyed) {
+            res.push_back(k.second);
+        }
+        return res;
+    }
+
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
@@ -4088,7 +4122,9 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // pending prompts: smallest remaining prompt first (see slots_by_remaining_prompt)
+            auto slots_prompt = slots_by_remaining_prompt();
+            iterate(slots_prompt, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full, skip remaining slots
                 }
