@@ -174,6 +174,46 @@ Test : `test-arg-parser` (bloc « --mtp-device: default, one device, refusals »
   (pas de PR), [unslothai#781](https://github.com/unslothai/llama.cpp/pull/781)
   (`LLAMA_SERVER_CACHE_HYBRID_KEEP`, ouverte). Compilée sur le boîtier sans CUDA le 22/12 ;
   `test-server-component`, `test-server-prompt-cache` et `test-arg-parser` passent.
+- `snotra-cache` : `snotra-voisin` plus le cache de prompts sur disque,
+  [ggml-org#32303](https://github.com/ggml-org/llama.cpp/pull/32303) (`--cache-disk`), non posé.
+  Fiche ci-dessous.
 - `inkling-kv-suspend` : notre patch `0001-kv-unified-marge-et-pause.patch` (dépôt Snotra,
   `boitier/llama-inkling/patches/`) sur le mix `b12649-mix-c7059d6` pour lequel il a été écrit.
   Pas en service ; ne s'applique pas sur `snotra`, où #33562 tient ce rôle.
+
+### Cache de prompts sur disque — `snotra-cache`, commits `722525926` et `9c9140e85`
+
+- Source : [ggml-org#32303](https://github.com/ggml-org/llama.cpp/pull/32303), commit de fusion
+  `571cefad8a0a65ffe1301f55d919b841d0da36bb`, cherry-pick sur `snotra-voisin` le 22/12. Conflits
+  de contexte seulement, résolus en gardant les deux côtés (liste dans le message du commit).
+  Deux retouches pour unslothai#781 : la boucle `LLAMA_SERVER_CACHE_KEEP_NEXT` d'`alloc()` passe
+  par le disque avant d'évincer, et `update_prompt_cache()` suit la nouvelle signature de
+  `find_better()`.
+- Amont : fusionnée le 16/12/2026. Pas dans `b13171`.
+- Unsloth : absente de la liste d'épingles de `b13171-mix-036ab38` (22/12).
+- En service : non.
+- Compatibilité lue dans le code : l'état sur disque est celui du cache en mémoire vive (même
+  `llama_state_seq_get_data` par place, donc valable avec `--kv-unified`) ; l'identifiant de
+  compatibilité couvre la mémoire récurrente (`rs_replay`) et le brouillon MTP ; un fichier garde
+  les points de reprise de la dernière requête et ceux du début des premier et dernier messages
+  utilisateur. Le disque ne reçoit que ce que `-cram` évince : `-cram` reste obligatoire.
+- [ggml-org#32358](https://github.com/ggml-org/llama.cpp/pull/32358) (partage de préfixe) n'est
+  pas porté : elle se désactive d'elle-même sur une mémoire à retour borné (« not supported by
+  the memory of this model »), et Qwen4 démarre avec `n_rs_seq = 2` (journal du 21/12), donc
+  ce type de mémoire. Le portage changerait l'ordre de lecture des cellules du cache KV pour
+  tous les modèles, sans gain pour Qwen4.
+
+#### Scénario : une conversation évincée de la mémoire vive revient du disque
+
+- Étant donné `--cache-ram N --cache-disk DOSSIER` et une conversation plus longue que
+  `--cache-disk-min-tokens`
+- Quand le cache en mémoire vive l'évince, puis qu'une requête reprend cette conversation
+- Alors le serveur relit le fichier au lieu de recalculer le prompt, et `/metrics` compte
+  `llamacpp:prompt_cache_disk_loads_total`
+
+Test : `test-server-component` (`server_tokens/get_hash`, `server_prompt_cache_disk`). Le cas
+« deux serveurs partagent le dossier » échouait ici à chaque passage : deux enregistrements de
+suite reçoivent la même date de fichier sous Linux 6.12. `9c9140e85` les espace de 20 ms, sans
+toucher au code du cache. Aussi :
+`tools/server/tests/unit/test_cache_disk.py` (demande un petit modèle, non joué ici) ;
+`llama-server --help | grep cache-disk`.
