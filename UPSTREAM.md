@@ -1,0 +1,179 @@
+# UPSTREAM — ce que le fork Snotra ajoute au llama.cpp d'Unsloth
+
+Ce fichier est la seule liste des ajouts de la branche `snotra` du fork
+`frinyvonnick/llama.cpp`, fork de [unslothai/llama.cpp](https://github.com/unslothai/llama.cpp).
+Il dit d'où la branche part, quels commits elle ajoute, et ce que chaque ajout change, vu de
+l'extérieur, avec le test qui le prouve. La raison de chaque changement est dans son message de
+commit ; ce fichier ne la répète pas.
+
+Aucun contrôle automatique ne le tient encore à jour (le fork LibreChat a le sien ; à écrire ici).
+
+## 1. D'où on est parti
+
+Le binaire d'Unsloth n'est pas sa branche `master`. C'est une étiquette de llama.cpp amont
+(ggml-org) sur laquelle Unsloth fusionne une liste de PR « épinglées » chacune à un commit
+précis : `scripts/unsloth/pr-set.json`, lu dans une étiquette `bNNNNN-mix-xxxxxxx` du dépôt
+Unsloth. Le `master` d'Unsloth ne porte que cet outillage et la liste.
+
+- Étiquette amont : `b12966` (ggml-org), commit `9a811bab3c4242226acfcdff4b75e64d590a1e0f`.
+- Liste d'épingles : étiquette Unsloth `b12966-mix-e49c75f`, commit
+  `1ab70f090938648254ce510485f2ba1242ad6707` : 49 épingles, toutes des PR d'unslothai.
+- Le mix : `ba30496c9`, dernier des 49 commits « Merge unslothai/llama.cpp#N @ sha » rejoués
+  par [`snotra/mix.sh`](snotra/mix.sh) (`snotra/mix.sh b12966 b12966-mix-e49c75f <branche>`).
+
+Pourquoi cette base. Le binaire Qwen4 en service vient de `/home/snotra/llama-qwen4-pause-tree`
+puis `/home/snotra/llama-qwen4-mtp-tree`, copies de `/home/claude/llama-qwen4-mix/tree` au commit
+`0ea66d1da` (build `b13533-0ea66d1da`). Ce commit est un mix local, absent de GitHub, construit
+le 04/12 par `/home/claude/llama-qwen4-mix/mix.sh` avec la base et la liste ci-dessus. Le mix
+rejoué ici a le même arbre, à l'octet près : `git rev-parse ba30496c9^{tree}` et
+`git rev-parse 0ea66d1da^{tree}` rendent tous deux `b933c3f1e1fd97b6bcffd4ef5ae99b6e313ab243`
+(relevé le 22/12), et `git rev-list --count` donne 13533, le numéro de build en service.
+L'autre clone lisible, `/home/claude/llama-qwen4` au commit `4f633de` (`master` d'Unsloth du
+03/12), n'a servi qu'à fournir l'outillage : ce n'est pas l'arbre d'un binaire.
+
+### Remonter vers un nouveau mix d'Unsloth
+
+1. Récupérer les étiquettes : `git fetch unsloth --tags` ; prendre la plus récente
+   `bNNNNN-mix-xxxxxxx` (au 22/12 : `b13171-mix-036ab38`, 234 épingles).
+2. Rejouer le mix sur une branche neuve :
+   `snotra/mix.sh bNNNNN bNNNNN-mix-xxxxxxx mix/bNNNNN-mix-xxxxxxx`. Un conflit arrête le script
+   et nomme l'épingle : c'est Unsloth qui doit la réépingler, on ne la corrige pas ici.
+3. Une branche de travail partie du mix : `git cherry-pick` des commits de la section 2, un par
+   un, dans l'ordre. Un patch déjà présent dans la nouvelle base (amont ou épingle Unsloth)
+   ne se reprend pas : le noter dans sa fiche, section 3, avec le commit qui le porte.
+   Un patch qui ne s'applique plus se refait de zéro contre ses scénarios de la section 3.
+4. Dans ce fichier : étiquette amont, liste d'épingles, mix et liste des commits, dans un commit
+   qui ne touche que `UPSTREAM.md`.
+5. [`snotra/build.sh`](snotra/build.sh), puis les tests cités par la section 3.
+6. La branche devient `snotra` par un push d'Yvonnick ; l'ancienne `snotra` reste lisible sous
+   une étiquette `snotra-bNNNNN` (un mix change tous les hash : la branche ne se fusionne pas,
+   elle se refait).
+
+Au 22/12, sur `b13171-mix-036ab38` : unslothai#781 s'applique tel quel ; unslothai#704 entre en
+conflit dans la boucle qui remplit le lot de prompt (épingle `LLAMA_SERVER_CKPT_TAIL_FUSE`) ; le
+correctif de ggml-org#34362 ne s'applique qu'avec décalage (`patch -F3` : 2 morceaux sur 2).
+ggml-org#34964 et #33562 ne sont ni dans `b13171` ni dans la liste d'épingles : ils restent à porter.
+
+### Ajouter un patch
+
+Le commit du patch d'abord, son message cite sa source (PR, commit, ou « local »). Puis un commit
+qui ne touche que `UPSTREAM.md` : sa ligne dans la liste et sa fiche. Un correctif écrit par
+Unsloth pour sa base (une PR unslothai) se préfère à la PR amont du même effet : il vise la même
+étiquette et se porte comme une épingle de plus.
+
+## 2. Les commits ajoutés
+
+Les commits de `ba30496c9..snotra`, du plus ancien au plus récent, hors commits qui ne touchent
+que `UPSTREAM.md`.
+
+- `b7a970dce` build : Unsloth fingerprint in build-info.cmake (post.sh of the mix)
+- `daf2a5ae1` llama : size the k-pool reserve of a unified KV cache by its stream count (ggml-org#34964)
+- `56fcff1e6` server : pause and recompute a request when the unified KV cache is full (ggml-org#33562)
+- `c24e99f27` model : --mtp-device places the built-in MTP draft block on its own device (Snotra, local)
+- `d7912dfcb` snotra : tools of the fork (mix of the Unsloth pr-set, build, #33562 resolution)
+
+## 3. Les patchs
+
+### Empreinte « Compiled by the Unsloth team » — `b7a970dce`
+
+- Source : étape `post.sh` du mix (`/home/claude/llama-qwen4-mix/post.sh`), qui modifie
+  `cmake/build-info.cmake` sans commit. L'étape `reconcile_op_count.py` ne change rien sur ce mix.
+- En service : oui, la chaîne est dans `libllama-common.so` des binaires `llama-qwen4-pause` et
+  `llama-qwen4-mtp` (relevé le 22/12).
+
+#### Scénario : la build se reconnaît comme une build Unsloth
+
+- Étant donné une build de `snotra`
+- Quand on lit `llama-server --version`
+- Alors la cible se termine par « (Compiled by the Unsloth team) »
+
+Test : `strings build/bin/libllama-common.so | grep "Compiled by the Unsloth team"`.
+
+### La réserve de l'indexeur comptée une fois — `daf2a5ae1`
+
+- Source : [ggml-org#34964](https://github.com/ggml-org/llama.cpp/pull/34964), commit de fusion
+  `0c4e8c850d34eaa7e6db4760ed764a3ade667f28`, porté sur ce mix le 17/12 (décalages de lignes
+  seulement).
+- Amont : fusionnée le 17/12/2026 (vérifié par `gh pr view` le 22/12). Pas dans `b13171`.
+- Unsloth : absente de la liste d'épingles de `master` et de `b13171-mix-036ab38` (22/12).
+- En service : oui, commit local `b146e00` de l'arbre en service. Contenu égal à ce portage :
+  supposé, non vérifié (l'arbre est illisible pour le compte `claude`).
+
+#### Scénario : plus de places ne grossit plus la réserve
+
+- Étant donné Qwen4 avec `--kv-unified` et 8 places
+- Quand le serveur démarre
+- Alors le tampon de calcul de la carte 0 au journal compte la remise en commun des clés de
+  l'indexeur une seule fois (655 + 0,5 × lot Mio), non une fois par place
+
+Test : `tests/llama-context/cases-rs.cpp` (cas modifiés par la PR) ; relevés du 17/12 dans le
+journal `docs/journal/2026-12-17-banc-cache-kv.md` du dépôt Snotra.
+
+### Pause et recalcul quand l'enveloppe est pleine — `56fcff1e6`
+
+- Source : [ggml-org#33562](https://github.com/ggml-org/llama.cpp/pull/33562), commit de fusion
+  `a537382b2dbc91d3b8bb15c33c0b0b813299b0e0`, cherry-pick avec la résolution du 20/12 rejouée
+  par [`snotra/resoudre-33562.py`](snotra/resoudre-33562.py) : le mécanisme « donor » amont et
+  les tests amont absents de cette base sont écartés ; une ligne ajoutée, `n_media()`.
+- Amont : fusionnée le 18/12/2026 (vérifié par `gh pr view` le 22/12). Pas dans `b13171`.
+- Unsloth : absente de la liste d'épingles de `master` et de `b13171-mix-036ab38` (22/12).
+- En service : oui (`--kv-unified-preempt` et `kv_preemptions_total` dans les bibliothèques
+  servies, relevé le 22/12). Égalité avec l'arbre servi : `common/arg.cpp` et
+  `common/common.h` ont les blobs `a019d10` et `1bd4cb3` que cite le `git diff` de l'arbre mtp
+  du 21/12 ; même résultat de tests que la build du 20/12 (67 tests, 310 assertions). Le reste
+  n'est pas vérifié : 620 lignes ajoutées ici contre 621 relevées le 20/12, une ligne d'écart
+  non localisée.
+
+#### Scénario : une enveloppe pleine ne coupe plus toutes les places
+
+- Étant donné `--kv-unified` et des requêtes qui remplissent l'enveloppe partagée
+- Quand une place ne trouve plus de cellule
+- Alors la requête la plus récente est mise en pause puis recalculée, aucune requête ne reçoit
+  « Context size has been exceeded », et `/metrics` compte `kv_preemptions_total`
+
+Test : `test-server-component` (`server_slot_sched_paused`, `server_queue_deferred_order`) ;
+`tools/server/tests/unit/test_kv_preempt.py` ; `llama-server --help | grep kv-unified-preempt`.
+
+### Le brouillon MTP sur sa propre carte — `c24e99f27`
+
+- Source : patch local du 21/12 (`/home/snotra/llama-qwen4-mtp-tree`, non commité là-bas). Diff
+  repris du rendu de ce chantier, test repris de son étape 2.
+- Amont et Unsloth : rien d'équivalent (recherche `gh` du 22/12 ; unslothai#614 et #674 touchent
+  le MTP sans placer le bloc).
+- En service : oui, `--mtp-device CUDA1` depuis le 21/12 à 12:03. Égalité avec l'arbre servi :
+  les cinq fichiers de code ont les blobs que cite son `git diff` (`fddb70f`, `c16af72`,
+  `f2196fd`, `5383736`, `a0050d6`) ; `tests/test-arg-parser.cpp` n'est pas vérifié.
+
+#### Scénario : le bloc brouillon part sur la 3060
+
+- Étant donné Qwen4 avec `--mtp-device CUDA1` et `-lv 4`
+- Quand le serveur charge le modèle
+- Alors le journal dit « layer  40 assigned to device CUDA1 (mtp_device) » et le cache du
+  brouillon est alloué sur CUDA1
+
+#### Scénario : une valeur fausse est refusée
+
+- Étant donné `--mtp-device CUDA0,CUDA1` ou `--mtp-device NOT_A_DEVICE`
+- Quand le serveur lit ses arguments
+- Alors il refuse de démarrer
+
+Test : `test-arg-parser` (bloc « --mtp-device: default, one device, refusals »).
+
+### Outils du fork — `d7912dfcb`
+
+[`snotra/mix.sh`](snotra/mix.sh), [`snotra/build.sh`](snotra/build.sh),
+[`snotra/resoudre-33562.py`](snotra/resoudre-33562.py). Aucun effet sur le binaire.
+
+## 4. Branches à côté de `snotra`
+
+- `snotra-voisin` : `snotra` plus trois correctifs du « mauvais voisin » (une longue lecture de
+  contexte bloque l'écriture des autres places), non posés :
+  [unslothai#704](https://github.com/unslothai/llama.cpp/pull/704)
+  (`LLAMA_SERVER_PREFILL_BUSY_MAX`, brouillon ouvert), le correctif « le plus court d'abord » du
+  [commentaire du 22/12 de ggml-org#34362](https://github.com/ggml-org/llama.cpp/issues/34362#issuecomment-7942689814)
+  (pas de PR), [unslothai#781](https://github.com/unslothai/llama.cpp/pull/781)
+  (`LLAMA_SERVER_CACHE_HYBRID_KEEP`, ouverte). Compilée sur le boîtier sans CUDA le 22/12 ;
+  `test-server-component`, `test-server-prompt-cache` et `test-arg-parser` passent.
+- `inkling-kv-suspend` : notre patch `0001-kv-unified-marge-et-pause.patch` (dépôt Snotra,
+  `boitier/llama-inkling/patches/`) sur le mix `b12649-mix-c7059d6` pour lequel il a été écrit.
+  Pas en service ; ne s'applique pas sur `snotra`, où #33562 tient ce rôle.
