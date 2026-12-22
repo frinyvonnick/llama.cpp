@@ -610,7 +610,11 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false);
 
         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+        // Linux file times are coarse (one timer tick, 4 ms here): two saves in a row can get the same time, and then
+        // which file is the oldest depends on the directory order
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const std::string oldest = disk_a.get_entries().front().name;
 
         // b sees the files of a and removes the oldest one to stay under its limit
