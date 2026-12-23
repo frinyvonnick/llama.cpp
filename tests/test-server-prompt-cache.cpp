@@ -328,6 +328,33 @@ static void test_reuse_summary(testing & t) {
             server_prompt_reuse_summary(44235, 0, 0, -1, 0));
 }
 
+// the case of 23/12 14:01: a new conversation reused 23 429 tokens of an entry of 48 031 tokens, the entry left the
+// cache and its own conversation processed 48 076 tokens again (Snotra, local)
+static void test_take(testing & t) {
+    {
+        auto cache = make_cache(0, false, false);
+        cache.states.push_back({ make_prompt(48, 1, { 10, 10 }), {} });
+
+        const auto prompt = cache.take(cache.states.begin(), 23);
+        t.assert_equal("partial: the slot gets the whole cached prompt", 48, prompt.n_tokens());
+        t.assert_equal("partial: the slot gets the checkpoints", (size_t) 2, prompt.checkpoints.size());
+        t.assert_equal("partial: the entry stays in the cache", (size_t) 1, cache.states.size());
+        if (!cache.states.empty()) {
+            t.assert_equal("partial: the entry keeps its tokens", 48, cache.states.front().prompt.n_tokens());
+            t.assert_equal("partial: the entry keeps its checkpoints", (size_t) 2, cache.states.front().prompt.checkpoints.size());
+        }
+    }
+    {
+        auto cache = make_cache(0, false, false);
+        cache.states.push_back({ make_prompt(48, 1, { 10, 10 }), {} });
+
+        const auto prompt = cache.take(cache.states.begin(), 48);
+        t.assert_equal("whole: the slot gets the cached prompt", 48, prompt.n_tokens());
+        t.assert_equal("whole: the slot gets the checkpoints", (size_t) 2, prompt.checkpoints.size());
+        t.assert_equal("whole: the entry leaves the cache", (size_t) 0, cache.states.size());
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -348,6 +375,7 @@ int main(int argc, char ** argv) {
     t.test("new_conversation_resumes",     test_new_conversation_resumes_at_system_prompt);
     t.test("ckpt_trim_keeps_system",       test_ckpt_trim_keeps_system_checkpoint);
     t.test("reuse_summary",                test_reuse_summary);
+    t.test("take",                         test_take);
 
     return t.summary();
 }

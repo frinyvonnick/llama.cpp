@@ -985,14 +985,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
+        prompt = take(it_best, lcp_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
 
     return true;
+}
+
+server_prompt server_prompt_cache::take(std::list<server_prompt_cache_state>::iterator it, int lcp) {
+    if (lcp < it->prompt.n_tokens()) {
+        return it->prompt.clone();
+    }
+
+    server_prompt res = std::move(it->prompt);
+
+    states.erase(it);
+
+    return res;
 }
 
 void server_prompt_cache::update() {

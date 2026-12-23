@@ -248,6 +248,11 @@ struct server_prompt_cache {
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
+    // the prompt of the entry `it` for a slot that shares its first `lcp` tokens (Snotra, local)
+    // the whole entry is reused: it leaves the cache. a part only: the slot gets a copy and the entry stays, the
+    // conversation it was saved for can still resume from it
+    server_prompt take(std::list<server_prompt_cache_state>::iterator it, int lcp);
+
     void update();
 
     // saves all the states to disk, they stay in the RAM
