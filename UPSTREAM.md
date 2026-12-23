@@ -223,7 +223,8 @@ toucher au code du cache. Aussi :
 ### Point de reprise de fin d'en-tête — `point-reprise-entete`, commit `0b8f085ed`
 
 - Source : locale (Snotra), diagnostic du 23/12 : chaque conversation neuve relisait l'en-tête
-  fixe de Qwen4 (consignes et définitions d'outils, environ 44 000 jetons, 39 à 47 s), parce que
+  fixe de Qwen4 (consignes et définitions d'outils, environ 42 000 jetons : point de reprise à
+  42 329, sur une première requête de 44 235 ; 39 à 47 s), parce que
   `--ctx-checkpoints 8` efface d'abord les plus anciens points de reprise, dont celui de la fin
   de l'en-tête.
 - Amont : rien d'équivalent (`gh search prs` sur ggml-org et unslothai, 23/12).
@@ -235,6 +236,17 @@ toucher au code du cache. Aussi :
   en mémoire vive le retire en dernier. Le disque le gardait déjà (`select_checkpoints`).
 - Journal : une ligne INFO par requête, des nombres seulement : `prompt reuse: n_prompt,
   n_cached, n_prefix, n_ckpt, n_past, n_process`.
+- Compromis : dans une conversation longue, une des `--ctx-checkpoints` places (8 en prod) est
+  prise par le point de fin d'en-tête. Il reste 7 points récents pour revenir en arrière après une
+  divergence en cours de conversation (régénération, édition d'un message).
+- Limite connue, hors du patch : le cache en mémoire vive choisit l'état à recharger sur le seul
+  préfixe commun, sans regarder où sont ses points de reprise, et refuse une entrée dont la part
+  gardée `f_keep` (préfixe commun / longueur de l'entrée) est sous 0,25
+  (`is_better_match`, `tools/server/server-slot-sched.cpp` ligne 518, appelée par
+  `server_prompt_cache::find_better` ligne 900). Une conversation neuve, qui ne partage que
+  l'en-tête, ne peut donc pas recharger une entrée de plus d'environ 169 000 jetons
+  (42 329 / 0,25). Si le cache en mémoire vive ne contient que de longues conversations,
+  l'en-tête sera relu malgré le patch.
 
 #### Scénario : une conversation neuve reprend l'en-tête depuis le cache
 
