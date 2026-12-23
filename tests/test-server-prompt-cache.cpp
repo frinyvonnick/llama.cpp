@@ -335,7 +335,7 @@ static void test_take(testing & t) {
         auto cache = make_cache(0, false, false);
         cache.states.push_back({ make_prompt(48, 1, { 10, 10 }), {} });
 
-        const auto prompt = cache.take(cache.states.begin(), 23);
+        const auto prompt = cache.take(cache.states.begin(), 23, false);
         t.assert_equal("partial: the slot gets the whole cached prompt", 48, prompt.n_tokens());
         t.assert_equal("partial: the slot gets the checkpoints", (size_t) 2, prompt.checkpoints.size());
         t.assert_equal("partial: the entry stays in the cache", (size_t) 1, cache.states.size());
@@ -348,10 +348,35 @@ static void test_take(testing & t) {
         auto cache = make_cache(0, false, false);
         cache.states.push_back({ make_prompt(48, 1, { 10, 10 }), {} });
 
-        const auto prompt = cache.take(cache.states.begin(), 48);
+        const auto prompt = cache.take(cache.states.begin(), 48, false);
         t.assert_equal("whole: the slot gets the cached prompt", 48, prompt.n_tokens());
         t.assert_equal("whole: the slot gets the checkpoints", (size_t) 2, prompt.checkpoints.size());
         t.assert_equal("whole: the entry leaves the cache", (size_t) 0, cache.states.size());
+    }
+    {
+        // the conversation the entry was saved for comes back with a slightly different end: no stale copy
+        auto cache = make_cache(0, false, false);
+        cache.states.push_back({ make_prompt(100, 1, {}), {} });
+
+        const auto prompt = cache.take(cache.states.begin(), 98, false);
+        t.assert_equal("98 %: the slot gets the cached prompt", 100, prompt.n_tokens());
+        t.assert_equal("98 %: the entry leaves the cache", (size_t) 0, cache.states.size());
+    }
+    {
+        auto cache = make_cache(0, false, false);
+        cache.states.push_back({ make_prompt(100, 1, {}), {} });
+
+        cache.take(cache.states.begin(), 49, false);
+        t.assert_equal("49 %: the entry stays in the cache", (size_t) 1, cache.states.size());
+    }
+    {
+        // the disk cache keeps its file, a RAM copy would push newer entries out
+        auto cache = make_cache(0, false, false);
+        cache.states.push_back({ make_prompt(100, 1, {}), {} });
+
+        const auto prompt = cache.take(cache.states.begin(), 49, true);
+        t.assert_equal("from disk, partial: the slot gets the cached prompt", 100, prompt.n_tokens());
+        t.assert_equal("from disk, partial: the entry leaves the RAM", (size_t) 0, cache.states.size());
     }
 }
 

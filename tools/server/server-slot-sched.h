@@ -230,6 +230,11 @@ struct server_prompt_cache {
     // the one with fewer tokens goes: either the new prompt is not cached, or `keep` is evicted
     const server_prompt_cache_state * keep = nullptr;
 
+    // a partly reused entry stays in the cache only when the reused part is below this share of it (Snotra, local)
+    // above, the new prompt is most likely the same conversation going on with a slightly different end, and the
+    // slot saves its newer state anyway: a copy of the old one would only take room
+    float keep_partial_max = 0.9f;
+
     size_t size() const;
 
     size_t n_tokens() const;
@@ -249,9 +254,10 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
     // the prompt of the entry `it` for a slot that shares its first `lcp` tokens (Snotra, local)
-    // the whole entry is reused: it leaves the cache. a part only: the slot gets a copy and the entry stays, the
-    // conversation it was saved for can still resume from it
-    server_prompt take(std::list<server_prompt_cache_state>::iterator it, int lcp);
+    // the whole entry is reused: it leaves the cache. a part only, below keep_partial_max: the slot gets a copy and
+    // the entry stays, the conversation it was saved for can still resume from it
+    // from_disk: the entry was just read from the disk cache, which keeps its file: it always leaves the RAM
+    server_prompt take(std::list<server_prompt_cache_state>::iterator it, int lcp, bool from_disk);
 
     void update();
 

@@ -927,6 +927,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    bool from_disk = false;
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
@@ -936,6 +937,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
+            from_disk = true;
         }
     }
 
@@ -985,7 +987,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = take(it_best, lcp_best);
+        prompt = take(it_best, lcp_best, from_disk);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -993,8 +995,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-server_prompt server_prompt_cache::take(std::list<server_prompt_cache_state>::iterator it, int lcp) {
-    if (lcp < it->prompt.n_tokens()) {
+server_prompt server_prompt_cache::take(std::list<server_prompt_cache_state>::iterator it, int lcp, bool from_disk) {
+    const int n_tokens = it->prompt.n_tokens();
+
+    if (!from_disk && lcp < n_tokens && float(lcp) / n_tokens < keep_partial_max) {
         return it->prompt.clone();
     }
 
