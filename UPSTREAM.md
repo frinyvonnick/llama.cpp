@@ -79,9 +79,10 @@ que `UPSTREAM.md`.
 - `0b8f085ed` server : keep the checkpoint at the end of the system prompt, log the prompt reuse in numbers (Snotra, local)
 - `c8c5ee0de` snotra : build.sh compiles test-server-prompt-cache
 - `100aeec82` server : copy a partly reused prompt cache entry instead of moving it out (Snotra, local)
+- `cb10a6f3e` server : a partly reused cache entry stays only below keep_partial_max, never when read from disk (Snotra, local)
 
 `c2fd3d9eb` (tout jusqu'à `c8c5ee0de`) est en service sur Qwen4 depuis le 23/12 à 11:09
-(`b13550-c2fd3d9eb`). `100aeec82` n'est pas posé.
+(`b13550-c2fd3d9eb`). `100aeec82` et `cb10a6f3e` ne sont pas posés.
 
 ## 3. Les patchs
 
@@ -283,34 +284,53 @@ Test : `test-server-prompt-cache` (`system_checkpoint`, `new_conversation_resume
 `ckpt_trim_keeps_system`, `reuse_summary`). Compilé et joué sous Windows (MSVC, sans CUDA) le
 23/12 ; `test-server-component` reste vert.
 
-### Reprise partielle sans effacer l'entrée — commit `100aeec82`
+### Reprise partielle sans effacer l'entrée — commits `100aeec82` et `cb10a6f3e`
 
 - Source : locale (Snotra), défaut du 23/12 à 14:01 : une conversation neuve a repris 23 429
   jetons d'une entrée de 48 031 jetons du cache en mémoire vive ; `server_prompt_cache::load`
   a sorti l'entrée du cache (`std::move` puis `states.erase`), et la conversation à qui elle
   appartenait a relu 48 076 jetons depuis zéro.
-- Amont : non cherché.
+- Amont : [ggml-org#24143](https://github.com/ggml-org/llama.cpp/pull/24143), ouverte depuis le
+  04/06/2026, même défaut ; elle garde l'entrée à chaque reprise, sans seuil ni cas du disque
+  (antérieure à #32303), sur l'ancien `server-task.cpp`. Voisine :
+  [ggml-org#34873](https://github.com/ggml-org/llama.cpp/pull/34873), ouverte, protège l'entrée à
+  restaurer quand `alloc()` fait de la place. Rien chez unslothai (`gh search prs`, 23/12).
 - En service : non.
 - Ce qui change : la décision sort de `load` dans `server_prompt_cache::take`. Entrée reprise en
   entier (préfixe commun = sa longueur) : elle quitte le cache, comme avant. Entrée reprise en
-  partie : la place reçoit une copie du prompt (jetons, points de reprise partagés) et l'entrée
-  reste. L'état lui-même n'a jamais été déplacé : il est restauré depuis l'entrée.
+  partie, sous `server_prompt_cache::keep_partial_max` (0,9) : la place reçoit une copie du prompt
+  (jetons, points de reprise partagés) et l'entrée reste. Au-dessus du seuil, ou pour une entrée
+  qui vient d'être relue du disque, elle quitte la mémoire vive comme avant. L'état lui-même n'a
+  jamais été déplacé : il est restauré depuis l'entrée.
 - Coût : l'entrée gardée occupe le cache en mémoire vive à côté de l'état que la place y
-  enregistrera ensuite ; `-cram` borne le total et évince les plus anciennes, vers le disque.
-  Une entrée relue du disque et reprise en partie reste aussi en mémoire vive.
+  enregistrera ensuite ; `-cram` borne le total et évince les plus anciennes, vers le disque. Les
+  points de reprise partagés par les deux comptent deux fois dans la taille : l'éviction arrive un
+  peu tôt, la borne n'est jamais dépassée.
+- Pourquoi le seuil : la conversation propriétaire qui revient avec une fin un peu différente
+  (régénération, fin retokenisée) reprend plus de 98 % de son entrée (3 des 12 reprises partielles
+  du journal de Qwen4 le 23/12 depuis 11:10) ; sa place enregistre ensuite l'état neuf, et
+  `alloc()` ne retire que les préfixes exacts : sans le seuil, une copie périmée restait.
+- Pourquoi pas le disque : le fichier reste sur le disque après la lecture ; une copie en mémoire
+  vive chassait des entrées plus récentes (une entrée de 92 196 jetons pèse 1,7 Gio, 14 % de
+  `-cram 12288`).
 
 #### Scénario : une conversation neuve ne détruit plus l'entrée d'une autre
 
 - Étant donné une conversation A rangée dans le cache en mémoire vive
-- Quand une conversation B reprend seulement le début de A (même en-tête), puis que A revient
+- Quand une conversation B reprend seulement le début de A (même en-tête, moins de 90 % de A),
+  puis que A revient
 - Alors A repart de son entrée : la ligne `prompt reuse` de A montre `n_past` proche de sa
   longueur, pas `n_past = 0`
 
-#### Scénario : une entrée reprise en entier quitte toujours le cache
+#### Scénario : une entrée reprise en entier, ou presque, quitte toujours le cache
 
-- Étant donné une entrée dont tout le prompt est le début de la nouvelle requête
+- Étant donné une entrée dont tout le prompt, ou plus de 90 %, est le début de la nouvelle requête,
+  ou une entrée qui vient d'être relue du disque
 - Quand la place la recharge
-- Alors l'entrée quitte le cache, comme avant le patch
+- Alors l'entrée quitte le cache en mémoire vive, comme avant le patch
 
-Test : `test-server-prompt-cache` (`take`), rouge avant le correctif (« partial: the entry stays
-in the cache », attendu 1, obtenu 0), vert après ; compilé sur le boîtier.
+Test : `test-server-prompt-cache` (`take` : reprise à 48 %, 49 %, 98 %, entière, et depuis le
+disque). Rouge avant chaque correctif (« partial: the entry stays in the cache » ; puis « 98 %: the
+entry leaves the cache » et « from disk, partial: the entry leaves the RAM »), vert après ;
+compilé sur le boîtier. Le câblage de `load` (choix de l'entrée, `from_disk`) n'a pas de test sans
+modèle.
