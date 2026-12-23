@@ -71,6 +71,17 @@ que `UPSTREAM.md`.
 - `56fcff1e6` server : pause and recompute a request when the unified KV cache is full (ggml-org#33562)
 - `c24e99f27` model : --mtp-device places the built-in MTP draft block on its own device (Snotra, local)
 - `d7912dfcb` snotra : tools of the fork (mix of the Unsloth pr-set, build, #33562 resolution)
+- `34dec2d27` server : cap the prompt tokens of a step that also decodes (LLAMA_SERVER_PREFILL_BUSY_MAX=N) (unslothai#704)
+- `bb013e500` server : add pending prompts to the batch smallest remaining prompt first (ggml-org#34362 comment)
+- `9bd6a4d07` server : keep a hybrid slot prompt in the prompt cache across an interleaved request (LLAMA_SERVER_CACHE_HYBRID_KEEP=1) (unslothai#781)
+- `722525926` server : prompt cache on disk, --cache-disk (ggml-org#32303)
+- `9c9140e85` tests : space the saves of the shared disk cache case (coarse file times)
+- `0b8f085ed` server : keep the checkpoint at the end of the system prompt, log the prompt reuse in numbers (Snotra, local)
+- `c8c5ee0de` snotra : build.sh compiles test-server-prompt-cache
+- `100aeec82` server : copy a partly reused prompt cache entry instead of moving it out (Snotra, local)
+
+`c2fd3d9eb` (tout jusqu'à `c8c5ee0de`) est en service sur Qwen4 depuis le 23/12 à 11:09
+(`b13550-c2fd3d9eb`). `100aeec82` n'est pas posé.
 
 ## 3. Les patchs
 
@@ -166,6 +177,9 @@ Test : `test-arg-parser` (bloc « --mtp-device: default, one device, refusals »
 
 ## 4. Branches à côté de `snotra`
 
+`snotra-voisin`, `snotra-cache` et `point-reprise-entete` sont entrées dans `snotra` le 23/12 et
+sont en service depuis `c2fd3d9eb`. Leurs fiches restent ici.
+
 - `snotra-voisin` : `snotra` plus trois correctifs du « mauvais voisin » (une longue lecture de
   contexte bloque l'écriture des autres places), non posés :
   [unslothai#704](https://github.com/unslothai/llama.cpp/pull/704)
@@ -193,7 +207,7 @@ Test : `test-arg-parser` (bloc « --mtp-device: default, one device, refusals »
   `find_better()`.
 - Amont : fusionnée le 16/12/2026. Pas dans `b13171`.
 - Unsloth : absente de la liste d'épingles de `b13171-mix-036ab38` (22/12).
-- En service : non.
+- En service : oui, depuis `c2fd3d9eb` (23/12, 11:09).
 - Compatibilité lue dans le code : l'état sur disque est celui du cache en mémoire vive (même
   `llama_state_seq_get_data` par place, donc valable avec `--kv-unified`) ; l'identifiant de
   compatibilité couvre la mémoire récurrente (`rs_replay`) et le brouillon MTP ; un fichier garde
@@ -228,7 +242,7 @@ toucher au code du cache. Aussi :
   `--ctx-checkpoints 8` efface d'abord les plus anciens points de reprise, dont celui de la fin
   de l'en-tête.
 - Amont : rien d'équivalent (`gh search prs` sur ggml-org et unslothai, 23/12).
-- En service : non.
+- En service : oui, depuis `c2fd3d9eb` (23/12, 11:09).
 - Ce qui change : la politique d'effacement sort de `create_checkpoint` dans
   `server_prompt::make_room_for_checkpoint`. Le point de reprise de fin d'en-tête (le dernier à
   `n_system` ou avant, `n_system` = début du premier message utilisateur) n'est jamais effacé
@@ -268,3 +282,35 @@ toucher au code du cache. Aussi :
 Test : `test-server-prompt-cache` (`system_checkpoint`, `new_conversation_resumes`,
 `ckpt_trim_keeps_system`, `reuse_summary`). Compilé et joué sous Windows (MSVC, sans CUDA) le
 23/12 ; `test-server-component` reste vert.
+
+### Reprise partielle sans effacer l'entrée — commit `100aeec82`
+
+- Source : locale (Snotra), défaut du 23/12 à 14:01 : une conversation neuve a repris 23 429
+  jetons d'une entrée de 48 031 jetons du cache en mémoire vive ; `server_prompt_cache::load`
+  a sorti l'entrée du cache (`std::move` puis `states.erase`), et la conversation à qui elle
+  appartenait a relu 48 076 jetons depuis zéro.
+- Amont : non cherché.
+- En service : non.
+- Ce qui change : la décision sort de `load` dans `server_prompt_cache::take`. Entrée reprise en
+  entier (préfixe commun = sa longueur) : elle quitte le cache, comme avant. Entrée reprise en
+  partie : la place reçoit une copie du prompt (jetons, points de reprise partagés) et l'entrée
+  reste. L'état lui-même n'a jamais été déplacé : il est restauré depuis l'entrée.
+- Coût : l'entrée gardée occupe le cache en mémoire vive à côté de l'état que la place y
+  enregistrera ensuite ; `-cram` borne le total et évince les plus anciennes, vers le disque.
+  Une entrée relue du disque et reprise en partie reste aussi en mémoire vive.
+
+#### Scénario : une conversation neuve ne détruit plus l'entrée d'une autre
+
+- Étant donné une conversation A rangée dans le cache en mémoire vive
+- Quand une conversation B reprend seulement le début de A (même en-tête), puis que A revient
+- Alors A repart de son entrée : la ligne `prompt reuse` de A montre `n_past` proche de sa
+  longueur, pas `n_past = 0`
+
+#### Scénario : une entrée reprise en entier quitte toujours le cache
+
+- Étant donné une entrée dont tout le prompt est le début de la nouvelle requête
+- Quand la place la recharge
+- Alors l'entrée quitte le cache, comme avant le patch
+
+Test : `test-server-prompt-cache` (`take`), rouge avant le correctif (« partial: the entry stays
+in the cache », attendu 1, obtenu 0), vert après ; compilé sur le boîtier.
