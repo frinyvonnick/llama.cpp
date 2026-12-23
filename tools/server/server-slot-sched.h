@@ -64,7 +64,27 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // the checkpoint at the end of the system prompt: the last one at or before n_system, nullptr if none
+    // a hybrid/recurrent state can only resume at a checkpoint, and this one is the longest prefix that other
+    // conversations with the same system prompt share
+    std::shared_ptr<const common_prompt_checkpoint> get_system_checkpoint() const;
+
+    struct erased_checkpoint {
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+        bool too_close; // within min_step of an earlier checkpoint, otherwise the oldest one
+    };
+
+    // erases checkpoints until one more fits in n_max: first, when the list is full, the ones within min_step of
+    // an earlier checkpoint that id_task did not create, then the oldest ones
+    // the system checkpoint is never erased while n_max > 1
+    std::vector<erased_checkpoint> make_room_for_checkpoint(int32_t n_max, int32_t min_step, int id_task);
 };
+
+// one log line per prompt, numbers only: never any text of the prompt
+// n_prompt: tokens of the new prompt, n_cached: tokens of the slot state before the reuse,
+// n_prefix: tokens shared by both, n_ckpt: tokens of the restored checkpoint (-1 if none), n_past: tokens kept
+std::string server_prompt_reuse_summary(int32_t n_prompt, int32_t n_cached, int32_t n_prefix, int64_t n_ckpt, int32_t n_past);
 
 struct server_prompt_data {
     common_state_data main;

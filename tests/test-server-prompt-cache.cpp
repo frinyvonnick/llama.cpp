@@ -9,6 +9,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-slot-sched.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -202,6 +203,131 @@ static void test_env(testing & t) {
     set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", nullptr);
 }
 
+// a recurrent checkpoint after n_tokens tokens holds the state at the position n_tokens - 1
+static std::shared_ptr<common_prompt_checkpoint> make_checkpoint(int64_t n_tokens, int id_task) {
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens = n_tokens;
+    ckpt->id_task  = id_task;
+    ckpt->pos_min  = (llama_pos) n_tokens - 1;
+    ckpt->pos_max  = (llama_pos) n_tokens - 1;
+    return ckpt;
+}
+
+static server_prompt make_prompt_with_checkpoints(int n_system, const std::vector<int64_t> & ckpt_n_tokens) {
+    server_prompt prompt;
+    prompt.n_system = n_system;
+    for (size_t i = 0; i < ckpt_n_tokens.size(); ++i) {
+        prompt.checkpoints.push_back(make_checkpoint(ckpt_n_tokens[i], (int) i + 1));
+    }
+    return prompt;
+}
+
+static std::vector<int64_t> checkpoint_n_tokens(const server_prompt & prompt) {
+    std::vector<int64_t> res;
+    for (const auto & ckpt : prompt.checkpoints) {
+        res.push_back(ckpt->n_tokens);
+    }
+    return res;
+}
+
+static void test_system_checkpoint(testing & t) {
+    const int32_t n_max    = 8;
+    const int32_t min_step = 1024;
+    const int     id_task  = 100;
+
+    {
+        // full list, the system checkpoint is the oldest: the next oldest goes instead
+        auto prompt = make_prompt_with_checkpoints(1000, { 1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000 });
+        t.assert_equal("found at the end of the system prompt", (int64_t) 1000, prompt.get_system_checkpoint()->n_tokens);
+
+        const auto erased = prompt.make_room_for_checkpoint(n_max, min_step, id_task);
+        t.assert_equal("one erased", (size_t) 1, erased.size());
+        t.assert_equal("room for one more", (size_t) n_max - 1, prompt.checkpoints.size());
+        t.assert_equal("the system checkpoint stays", (int64_t) 1000, prompt.checkpoints.front()->n_tokens);
+        t.assert_equal("the next oldest is erased", (int64_t) 3000, erased.empty() ? -1 : erased.front().ckpt->n_tokens);
+    }
+    {
+        // an earlier checkpoint within min_step: the system checkpoint is not erased as too close to it
+        auto prompt = make_prompt_with_checkpoints(1000, { 500, 1000, 3000, 5000, 7000, 9000, 11000, 13000 });
+        prompt.make_room_for_checkpoint(n_max, min_step, id_task);
+        const auto kept = checkpoint_n_tokens(prompt);
+        t.assert_true("too close: the system checkpoint stays", std::find(kept.begin(), kept.end(), 1000) != kept.end());
+        t.assert_true("too close: room for one more", kept.size() < (size_t) n_max);
+    }
+    {
+        // a single place: it cannot be kept for the system prompt
+        auto prompt = make_prompt_with_checkpoints(1000, { 1000 });
+        prompt.make_room_for_checkpoint(1, min_step, id_task);
+        t.assert_equal("n_max 1: erased", (size_t) 0, prompt.checkpoints.size());
+    }
+    {
+        // the system prompt is not known: the oldest goes, as before
+        auto prompt = make_prompt_with_checkpoints(-1, { 1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000 });
+        t.assert_true("unknown system prompt: none", prompt.get_system_checkpoint() == nullptr);
+        prompt.make_room_for_checkpoint(n_max, min_step, id_task);
+        t.assert_equal("unknown system prompt: the oldest is erased", (int64_t) 3000, prompt.checkpoints.front()->n_tokens);
+    }
+}
+
+// the case of 23/12: a conversation goes on for 12 turns, then a new one starts with the same system prompt
+static void test_new_conversation_resumes_at_system_prompt(testing & t) {
+    const int32_t n_max      = 8;
+    const int32_t min_step   = 1024;
+    const int     n_system   = 1000;
+    const int     n_turn     = 2000;
+    const int     n_turns    = 12;
+    const int     n_new_tail = 3; // the new conversation shares the start of the first user message
+
+    server_prompt prompt;
+    prompt.n_system = n_system;
+    for (int turn = 0; turn < n_turns; ++turn) {
+        // one checkpoint at the start of each turn's user message, the first one at the end of the system prompt
+        prompt.make_room_for_checkpoint(n_max, min_step, turn + 1);
+        prompt.checkpoints.push_back(make_checkpoint(n_system + (int64_t) turn * n_turn, turn + 1));
+    }
+
+    llama_tokens tokens;
+    const int n_cached = n_system + n_turns * n_turn;
+    for (int i = 0; i < n_cached; ++i) {
+        tokens.push_back(i);
+    }
+    prompt.tokens = server_tokens(tokens, false);
+
+    const int32_t n_prefix = n_system + n_new_tail;
+    const llama_pos pos_min_live = n_cached - 1;
+    const auto reuse = prompt.get_reuse(n_prefix, true, 0, pos_min_live);
+
+    t.assert_true("a checkpoint is restored", reuse.ckpt != nullptr);
+    t.assert_equal("at the end of the system prompt", (int64_t) n_system, reuse.ckpt ? reuse.ckpt->n_tokens : -1);
+    t.assert_equal("the system prompt is not processed again", (int32_t) n_system, reuse.n_past);
+}
+
+static void test_ckpt_trim_keeps_system_checkpoint(testing & t) {
+    // state 100 + checkpoints 4 x 60 = 340 > 300: one checkpoint goes
+    auto prompt = make_prompt(50, 1000, { 60, 60, 60, 60 });
+    prompt.n_system = 0; // the oldest checkpoint (n_tokens 0) is at the end of the system prompt
+
+    auto cache = make_cache(300, true, false);
+    const auto * cur = cache.alloc(prompt, 100, 0);
+    t.assert_true("cached", cur != nullptr);
+    if (cur != nullptr) {
+        const auto kept = checkpoint_n_tokens(cur->prompt);
+        t.assert_equal("three kept", (size_t) 3, kept.size());
+        t.assert_true("the system checkpoint is kept", !kept.empty() && kept.front() == 0);
+        t.assert_true("the next oldest goes", std::find(kept.begin(), kept.end(), 1) == kept.end());
+        t.assert_true("entry fits", cache.size() <= cache.limit_size);
+    }
+}
+
+static void test_reuse_summary(testing & t) {
+    t.assert_equal("restored checkpoint",
+            std::string("prompt reuse: n_prompt = 44235, n_cached = 96258, n_prefix = 42400, n_ckpt = 42329, n_past = 42329, n_process = 1906"),
+            server_prompt_reuse_summary(44235, 96258, 42400, 42329, 42329));
+    t.assert_equal("nothing reused",
+            std::string("prompt reuse: n_prompt = 44235, n_cached = 0, n_prefix = 0, n_ckpt = -1, n_past = 0, n_process = 44235"),
+            server_prompt_reuse_summary(44235, 0, 0, -1, 0));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -218,6 +344,10 @@ int main(int argc, char ** argv) {
     t.test("keep_next", test_keep_next);
     t.test("both",      test_both);
     t.test("env",       test_env);
+    t.test("system_checkpoint",            test_system_checkpoint);
+    t.test("new_conversation_resumes",     test_new_conversation_resumes_at_system_prompt);
+    t.test("ckpt_trim_keeps_system",       test_ckpt_trim_keeps_system_checkpoint);
+    t.test("reuse_summary",                test_reuse_summary);
 
     return t.summary();
 }

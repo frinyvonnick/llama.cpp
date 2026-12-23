@@ -64,6 +64,58 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+std::shared_ptr<const common_prompt_checkpoint> server_prompt::get_system_checkpoint() const {
+    std::shared_ptr<const common_prompt_checkpoint> res;
+    if (n_system < 0) {
+        return res;
+    }
+
+    for (const auto & ckpt : checkpoints) {
+        if (ckpt->n_tokens <= n_system && (res == nullptr || ckpt->n_tokens > res->n_tokens)) {
+            res = ckpt;
+        }
+    }
+
+    return res;
+}
+
+std::vector<server_prompt::erased_checkpoint> server_prompt::make_room_for_checkpoint(int32_t n_max, int32_t min_step, int id_task) {
+    std::vector<erased_checkpoint> res;
+
+    // with a single place, the system checkpoint would block every newer one
+    const auto ckpt_system = n_max > 1 ? get_system_checkpoint() : nullptr;
+
+    // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+    int64_t last = -1;
+    for (auto it = checkpoints.begin(); checkpoints.size() + 1 >= (size_t) n_max && it != checkpoints.end(); ) {
+        const auto & cur = **it;
+        if (*it != ckpt_system && cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + min_step) {
+            res.push_back({ *it, true });
+            it = checkpoints.erase(it);
+            continue;
+        }
+
+        last = cur.n_tokens;
+        ++it;
+    }
+
+    while (!checkpoints.empty() && checkpoints.size() >= (size_t) n_max) {
+        auto it = checkpoints.begin();
+        if (*it == ckpt_system) {
+            ++it;
+        }
+        res.push_back({ *it, false });
+        checkpoints.erase(it);
+    }
+
+    return res;
+}
+
+std::string server_prompt_reuse_summary(int32_t n_prompt, int32_t n_cached, int32_t n_prefix, int64_t n_ckpt, int32_t n_past) {
+    return string_format("prompt reuse: n_prompt = %d, n_cached = %d, n_prefix = %d, n_ckpt = %" PRId64 ", n_past = %d, n_process = %d",
+            n_prompt, n_cached, n_prefix, n_ckpt, n_past, n_prompt - n_past);
+}
+
 //
 // server_prompt_cache_disk
 //
@@ -683,15 +735,26 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // re-processed the full prompt. drop the oldest checkpoints from the cached copy instead; the live slot keeps all
     // of them. restoring the entry is exact (state at its last token); only a later divergence before the newest kept
     // checkpoint falls back further.
-    size_t n_ckpt_drop = 0;
+    // the checkpoint at the end of the system prompt goes last: it is the one a new conversation resumes from
+    std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpt_drop;
     if (ckpt_trim && limit_size > 0 && state_size_tgt + state_size_dft <= limit_size) {
-        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size_tgt + state_size_dft + checkpoints_size > limit_size; ++it) {
-            checkpoints_size -= (*it)->size();
-            n_ckpt_drop++;
+        const auto ckpt_system = prompt.get_system_checkpoint();
+        std::vector<std::shared_ptr<const common_prompt_checkpoint>> order;
+        for (const auto & ckpt : prompt.checkpoints) {
+            if (ckpt != ckpt_system) {
+                order.push_back(ckpt);
+            }
         }
-        if (n_ckpt_drop > 0) {
-            SRV_WRN(" - dropped the %zu oldest of %zu context checkpoints from the cached copy to fit the cache size limit %.3f MiB\n",
-                    n_ckpt_drop, prompt.checkpoints.size(), limit_size / (1024.0 * 1024.0));
+        if (ckpt_system) {
+            order.push_back(ckpt_system);
+        }
+        for (auto it = order.begin(); it != order.end() && state_size_tgt + state_size_dft + checkpoints_size > limit_size; ++it) {
+            checkpoints_size -= (*it)->size();
+            ckpt_drop.push_back(*it);
+        }
+        if (!ckpt_drop.empty()) {
+            SRV_WRN(" - dropped %zu of %zu context checkpoints from the cached copy (oldest first, the system prompt one last) to fit the cache size limit %.3f MiB\n",
+                    ckpt_drop.size(), prompt.checkpoints.size(), limit_size / (1024.0 * 1024.0));
         }
     }
 
@@ -783,8 +846,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
-    for (size_t i = 0; i < n_ckpt_drop; ++i) {
-        states.back().prompt.checkpoints.pop_front();
+    for (const auto & ckpt : ckpt_drop) {
+        states.back().prompt.checkpoints.remove(ckpt);
     }
 
     return &states.back();
