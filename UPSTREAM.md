@@ -177,6 +177,8 @@ Test : `test-arg-parser` (bloc « --mtp-device: default, one device, refusals »
 - `snotra-cache` : `snotra-voisin` plus le cache de prompts sur disque,
   [ggml-org#32303](https://github.com/ggml-org/llama.cpp/pull/32303) (`--cache-disk`), non posé.
   Fiche ci-dessous.
+- `point-reprise-entete` : `snotra-cache` plus le point de reprise de fin d'en-tête gardé et la
+  ligne de reprise en nombres (Snotra, local), non posé. Fiche ci-dessous.
 - `inkling-kv-suspend` : notre patch `0001-kv-unified-marge-et-pause.patch` (dépôt Snotra,
   `boitier/llama-inkling/patches/`) sur le mix `b12649-mix-c7059d6` pour lequel il a été écrit.
   Pas en service ; ne s'applique pas sur `snotra`, où #33562 tient ce rôle.
@@ -217,3 +219,40 @@ suite reçoivent la même date de fichier sous Linux 6.12. `9c9140e85` les espac
 toucher au code du cache. Aussi :
 `tools/server/tests/unit/test_cache_disk.py` (demande un petit modèle, non joué ici) ;
 `llama-server --help | grep cache-disk`.
+
+### Point de reprise de fin d'en-tête — `point-reprise-entete`, commit `0b8f085ed`
+
+- Source : locale (Snotra), diagnostic du 23/12 : chaque conversation neuve relisait l'en-tête
+  fixe de Qwen4 (consignes et définitions d'outils, environ 44 000 jetons, 39 à 47 s), parce que
+  `--ctx-checkpoints 8` efface d'abord les plus anciens points de reprise, dont celui de la fin
+  de l'en-tête.
+- Amont : rien d'équivalent (ni ggml-org, ni épingle Unsloth au 23/12, non vérifié par `gh`).
+- En service : non.
+- Ce qui change : la politique d'effacement sort de `create_checkpoint` dans
+  `server_prompt::make_room_for_checkpoint`. Le point de reprise de fin d'en-tête (le dernier à
+  `n_system` ou avant, `n_system` = début du premier message utilisateur) n'est jamais effacé
+  tant que `--ctx-checkpoints` dépasse 1. Avec `LLAMA_SERVER_CACHE_CKPT_TRIM`, la copie du cache
+  en mémoire vive le retire en dernier. Le disque le gardait déjà (`select_checkpoints`).
+- Journal : une ligne INFO par requête, des nombres seulement : `prompt reuse: n_prompt,
+  n_cached, n_prefix, n_ckpt, n_past, n_process`.
+
+#### Scénario : une conversation neuve reprend l'en-tête depuis le cache
+
+- Étant donné un modèle à mémoire hybride, `--ctx-checkpoints 8`, et une conversation de plus de
+  8 tours dans le cache
+- Quand une conversation neuve arrive avec le même en-tête
+- Alors le point de reprise de fin d'en-tête est restauré et l'en-tête n'est pas relu : la ligne
+  `prompt reuse` montre `n_ckpt` égal à la fin de l'en-tête et `n_process` égal à la partie
+  variable seulement
+
+#### Scénario : le point de reprise de fin d'en-tête n'est jamais effacé
+
+- Étant donné une liste de points de reprise pleine
+- Quand le serveur fait de la place pour un nouveau point, ou que le cache en mémoire vive rogne
+  sa copie
+- Alors c'est le plus ancien des autres points qui part, jamais celui de la fin de l'en-tête ;
+  avec une seule place, ou sans message utilisateur, rien ne change
+
+Test : `test-server-prompt-cache` (`system_checkpoint`, `new_conversation_resumes`,
+`ckpt_trim_keeps_system`, `reuse_summary`). Compilé et joué sous Windows (MSVC, sans CUDA) le
+23/12 ; `test-server-component` reste vert.
