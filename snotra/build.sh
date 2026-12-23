@@ -19,5 +19,5 @@ nice -n 19 cmake -S . -B "$BUILD_DIR" \
   -DLLAMA_CURL=OFF \
   -DLLAMA_BUILD_TESTS=ON
 nice -n 19 cmake --build "$BUILD_DIR" -j "$JOBS" \
-  --target llama-server test-server-component test-arg-parser
+  --target llama-server test-server-component test-server-prompt-cache test-arg-parser
 "$BUILD_DIR/bin/llama-server" --version
