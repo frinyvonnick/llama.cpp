@@ -226,7 +226,7 @@ toucher au code du cache. Aussi :
   fixe de Qwen4 (consignes et définitions d'outils, environ 44 000 jetons, 39 à 47 s), parce que
   `--ctx-checkpoints 8` efface d'abord les plus anciens points de reprise, dont celui de la fin
   de l'en-tête.
-- Amont : rien d'équivalent (ni ggml-org, ni épingle Unsloth au 23/12, non vérifié par `gh`).
+- Amont : rien d'équivalent (`gh search prs` sur ggml-org et unslothai, 23/12).
 - En service : non.
 - Ce qui change : la politique d'effacement sort de `create_checkpoint` dans
   `server_prompt::make_room_for_checkpoint`. Le point de reprise de fin d'en-tête (le dernier à
