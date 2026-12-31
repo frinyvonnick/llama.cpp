@@ -80,9 +80,11 @@ que `UPSTREAM.md`.
 - `c8c5ee0de` snotra : build.sh compiles test-server-prompt-cache
 - `100aeec82` server : copy a partly reused prompt cache entry instead of moving it out (Snotra, local)
 - `cb10a6f3e` server : a partly reused cache entry stays only below keep_partial_max, never when read from disk (Snotra, local)
+- `9f91b4dec` server : réserver les dernières places aux requêtes qui les visent par id_slot, --slots-reserved (Snotra, local)
 
 `c2fd3d9eb` (tout jusqu'à `c8c5ee0de`) est en service sur Qwen4 depuis le 23/12 à 11:09
-(`b13550-c2fd3d9eb`). `100aeec82` et `cb10a6f3e` ne sont pas posés.
+(`b13550-c2fd3d9eb`). `100aeec82` et `cb10a6f3e` ne sont pas posés. `9f91b4dec` (branche
+`place-juge`, 31/12) n'est pas posé.
 
 ## 3. Les patchs
 
@@ -334,3 +336,37 @@ disque). Rouge avant chaque correctif (« partial: the entry stays in the cache 
 entry leaves the cache » et « from disk, partial: the entry leaves the RAM »), vert après ;
 compilé sur le boîtier. Le câblage de `load` (choix de l'entrée, `from_disk`) n'a pas de test sans
 modèle.
+
+### Places réservées au juge — branche `place-juge`, commit `9f91b4dec`
+
+- Source : locale (Snotra), tranche T4 du mode auto de LibreChat, option (a) choisie par Yvonnick
+  le 31/12. Le juge vise la place 8 de Qwen4 par `id_slot` ; sans réservation, le choix
+  automatique la donne aussi aux agents, et le juge attend puis évince leur cache.
+- Amont : rien de cherché chez ggml-org ni unslothai le 31/12 (à faire avant un portage).
+- En service : non.
+- Ce qui change : `--slots-reserved N` (`LLAMA_ARG_SLOTS_RESERVED`) réserve les N dernières places.
+  Une requête sans `id_slot` ne les prend jamais : ni par similarité, ni comme place vide ou la
+  plus ancienne, ni comme place d'une requête fille (`get_free_slots`). Une requête avec `id_slot`
+  les prend comme avant, et attend si la place travaille. Par défaut 0 : rien ne change. Toutes
+  les places réservées : le serveur refuse de démarrer.
+- Coût : les requêtes sans `id_slot` ont N places de moins ; une place réservée vide ne sert à
+  personne d'autre.
+
+#### Scénario : une requête sans id_slot ne prend jamais une place réservée
+
+- Étant donné `-np 9 --slots-reserved 1`, les places 0 à 7 occupées et la place 8 libre
+- Quand une requête arrive sans `id_slot`
+- Alors elle attend une place de 0 à 7 ; la place 8 reste libre
+
+#### Scénario : la requête du juge prend sa place
+
+- Étant donné la place 8 réservée et libre, et une conversation qui tient la place 0 avec le même
+  début de prompt
+- Quand une requête arrive avec `id_slot: 8`
+- Alors elle prend la place 8 (« selected slot by id (8) » au journal)
+
+Test : `test-server-component` (`server_slot_sched_reserved` : autres places occupées,
+similarité, places libres). Rouge avant le patch (4 assertions sur 9), vert après ; compilé et joué
+sous Windows (MSVC 14.51, sans CUDA) le 31/12, avec `test-server-component` entier,
+`test-server-prompt-cache` et `test-arg-parser` verts. Le câblage de l'option dans
+`server-context.cpp` (refus au démarrage) n'a pas de test sans modèle.
