@@ -81,10 +81,12 @@ que `UPSTREAM.md`.
 - `100aeec82` server : copy a partly reused prompt cache entry instead of moving it out (Snotra, local)
 - `cb10a6f3e` server : a partly reused cache entry stays only below keep_partial_max, never when read from disk (Snotra, local)
 - `9f91b4dec` server : réserver les dernières places aux requêtes qui les visent par id_slot, --slots-reserved (Snotra, local)
+- `dee5834af` server : borner n_cmpl et les groupes de /decision aux places non réservées (Snotra, local)
 
 `c2fd3d9eb` (tout jusqu'à `c8c5ee0de`) est en service sur Qwen4 depuis le 23/12 à 11:09
-(`b13550-c2fd3d9eb`). `100aeec82` et `cb10a6f3e` ne sont pas posés. `9f91b4dec` (branche
-`place-juge`, 31/12) n'est pas posé.
+(`b13550-c2fd3d9eb`). `100aeec82` et `cb10a6f3e` ne sont pas posés. `9f91b4dec` et `dee5834af`
+(branche `place-juge`, 31/12) ne sont pas posés ; leur pose emporte aussi `100aeec82` et
+`cb10a6f3e`.
 
 ## 3. Les patchs
 
@@ -337,7 +339,7 @@ entry leaves the cache » et « from disk, partial: the entry leaves the RAM »)
 compilé sur le boîtier. Le câblage de `load` (choix de l'entrée, `from_disk`) n'a pas de test sans
 modèle.
 
-### Places réservées au juge — branche `place-juge`, commit `9f91b4dec`
+### Places réservées au juge — branche `place-juge`, commits `9f91b4dec` et `dee5834af`
 
 - Source : locale (Snotra), tranche T4 du mode auto de LibreChat, option (a) choisie par Yvonnick
   le 31/12. Le juge vise la place 8 de Qwen4 par `id_slot` ; sans réservation, le choix
@@ -348,7 +350,9 @@ modèle.
   Une requête sans `id_slot` ne les prend jamais : ni par similarité, ni comme place vide ou la
   plus ancienne, ni comme place d'une requête fille (`get_free_slots`). Une requête avec `id_slot`
   les prend comme avant, et attend si la place travaille. Par défaut 0 : rien ne change. Toutes
-  les places réservées : le serveur refuse de démarrer.
+  les places réservées : le serveur refuse de démarrer. `n_cmpl` et les groupes de la route
+  `/decision` sont bornés aux places non réservées (`dee5834af`) : au-delà, la requête est refusée
+  au lieu d'attendre sans fin des places filles.
 - Coût : les requêtes sans `id_slot` ont N places de moins ; une place réservée vide ne sert à
   personne d'autre.
 
@@ -366,7 +370,9 @@ modèle.
 - Alors elle prend la place 8 (« selected slot by id (8) » au journal)
 
 Test : `test-server-component` (`server_slot_sched_reserved` : autres places occupées,
-similarité, places libres). Rouge avant le patch (4 assertions sur 9), vert après ; compilé et joué
-sous Windows (MSVC 14.51, sans CUDA) le 31/12, avec `test-server-component` entier,
-`test-server-prompt-cache` et `test-arg-parser` verts. Le câblage de l'option dans
-`server-context.cpp` (refus au démarrage) n'a pas de test sans modèle.
+similarité, requête par id, nombre de complétions, places libres). Rouge avant `9f91b4dec`
+(4 assertions sur 9), puis rouge avant `dee5834af` sur le nombre de complétions ; vert après,
+14 assertions. Les cas « requête par id » caractérisent des chemins inchangés. Compilé et joué
+sous Windows (MSVC 14.51, sans CUDA) le 31/12, avec `test-server-component` entier (75 tests),
+`test-server-prompt-cache` et `test-arg-parser` verts. Le câblage dans `server-context.cpp`
+(refus au démarrage, groupes de `/decision`) n'a pas de test sans modèle.
