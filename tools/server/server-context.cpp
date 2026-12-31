@@ -6868,7 +6868,7 @@ void server_routes::init_routes() {
                 }
             }
             if (decision.can_share_prompt()) {
-                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
+                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel - params.n_slots_reserved);
             }
             rd.post_tasks(std::move(tasks));
         }

@@ -1715,6 +1715,47 @@ static void test_server_slot_sched_reserved(testing & t) {
         sched.slot_prompt_similarity = 0.0f;
     });
 
+    t.test("request by id", [&](testing & t) {
+        task.id_slot = 1;
+        t.assert_equal("a request for a slot that is not reserved takes it", 1, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 5;
+        t.assert_equal("an id out of bounds wraps around, to the reserved slot", 2, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 2;
+        slots[2].is_processing = true;
+        const auto plan = sched.select(slots, task, {}, nullptr);
+        t.assert_equal("the reserved slot is busy, the request for it is deferred on it", 2, plan.id_slot);
+        t.assert_true("the busy slot keeps its cache", !plan.update_cache);
+        slots[2].is_processing = false;
+
+        task.id_slot = -1;
+    });
+
+    t.test("number of completions", [&](testing & t) {
+        // a request without id_slot has only the slots that are not reserved for itself and its children
+        common_params params_base;
+        params_base.n_parallel = 3;
+        params_base.n_slots_reserved = 1;
+        task_params params;
+        server_schema::field_eval_context ctx(params);
+        for (const auto & f : server_schema::make_llama_cmpl_schema(params_base, params)) {
+            if (std::string(f->name[0]) != "n_cmpl") {
+                continue;
+            }
+            bool refused = false;
+            try {
+                f->eval(ctx, json {{"n_cmpl", 3}});
+            } catch (const std::exception &) {
+                refused = true;
+            }
+            t.assert_true("more completions than slots that are not reserved: refused", refused);
+
+            f->eval(ctx, json {{"n_cmpl", 2}});
+            t.assert_equal("as many completions as slots that are not reserved", 2, params.n_cmpl);
+        }
+    });
+
     t.test("free slots", [&](testing & t) {
         // the child requests of a parallel completion take free slots, never the reserved one
         t.assert_equal("the reserved slot is never free", (size_t) 2, sched.get_free_slots(slots, 3, -1).size());
