@@ -1525,6 +1525,13 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
+        // at least one slot must stay for the requests without id_slot
+        if (params_base.n_slots_reserved > 0 && params_base.n_slots_reserved >= params_base.n_parallel) {
+            SRV_ERR("--slots-reserved (%d) must be lower than the number of slots (%d)\n", params_base.n_slots_reserved, params_base.n_parallel);
+            return false;
+        }
+        slot_sched.n_slots_reserved = params_base.n_slots_reserved;
+
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         {

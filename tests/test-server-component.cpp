@@ -1663,6 +1663,67 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_slot_sched_reserved(testing & t) {
+    server_prompt empty;
+    server_prompt other;
+    other.tokens = server_tokens(llama_tokens{7, 8, 9}, false);
+    server_prompt same;
+    same.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
+
+    // the last slot, 2, is reserved: only a request that asks for it by id takes it
+    server_slot_sched sched;
+    sched.n_slots_reserved = 1;
+
+    std::vector<server_slot_info> slots(3);
+    for (int i = 0; i < 3; i++) {
+        slots[i].id = i;
+        slots[i].prompt = &empty;
+    }
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
+
+    t.test("other slots busy", [&](testing & t) {
+        slots[0].is_processing = true;
+        slots[1].is_processing = true;
+        t.assert_equal("a request without id waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 2;
+        t.assert_equal("a request for the reserved slot takes it", 2, sched.select(slots, task, {}, nullptr).id_slot);
+        task.id_slot = -1;
+
+        sched.n_slots_reserved = 0;
+        t.assert_equal("no reserved slot, a request without id takes the idle slot", 2, sched.select(slots, task, {}, nullptr).id_slot);
+        sched.n_slots_reserved = 1;
+
+        slots[0].is_processing = false;
+        slots[1].is_processing = false;
+    });
+
+    t.test("prompt similarity", [&](testing & t) {
+        sched.slot_prompt_similarity = 0.1f;
+        slots[0].prompt = &other;
+        slots[1].prompt = &other;
+        slots[2].prompt = &same;
+        t.assert_equal("the reserved slot holds the same prompt, a request without id takes another slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 2;
+        t.assert_equal("a request for the reserved slot takes it", 2, sched.select(slots, task, {}, nullptr).id_slot);
+        task.id_slot = -1;
+
+        slots[2].prompt = &empty;
+        sched.slot_prompt_similarity = 0.0f;
+    });
+
+    t.test("free slots", [&](testing & t) {
+        // the child requests of a parallel completion take free slots, never the reserved one
+        t.assert_equal("the reserved slot is never free", (size_t) 2, sched.get_free_slots(slots, 3, -1).size());
+        for (int id : sched.get_free_slots(slots, 3, -1)) {
+            t.assert_true("a free slot is not reserved", id != 2);
+        }
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1683,7 +1744,8 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_slot_sched_paused", test_server_slot_sched_paused);
-    t.test("server_pipe",   test_server_pipe);
+    t.test("server_slot_sched_reserved", test_server_slot_sched_reserved);
+    t.test("server_pipe",  test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("server_queue_deferred_order", test_server_queue_deferred_order);
     t.test("decision_escape", test_decision_escape);

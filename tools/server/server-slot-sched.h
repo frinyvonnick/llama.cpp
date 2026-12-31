@@ -304,6 +304,9 @@ struct server_slot_plan {
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
+    // the last n_slots_reserved slots only take the requests that ask for them by id_slot (Snotra, local)
+    int32_t n_slots_reserved = 0;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 

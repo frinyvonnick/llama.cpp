@@ -1046,10 +1046,15 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
-static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
+// the last n_slots_reserved slots only take the requests that ask for them by id_slot (Snotra, local)
+static bool is_reserved(const server_slot_info & slot, size_t n_slots, int32_t n_slots_reserved) {
+    return n_slots_reserved > 0 && slot.id >= (int) n_slots - n_slots_reserved;
+}
+
+static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot, int32_t n_slots_reserved) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
-        if (!slot.is_processing && slot.id != exclude_id_slot) {
+        if (!slot.is_processing && slot.id != exclude_id_slot && !is_reserved(slot, slots.size(), n_slots_reserved)) {
             free_slots.push_back(&slot);
         }
     }
@@ -1068,7 +1073,7 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
 
 std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const {
     std::vector<int> res;
-    for (const auto * slot : get_free_slot_infos(slots, n_slots_needed, exclude_id_slot)) {
+    for (const auto * slot : get_free_slot_infos(slots, n_slots_needed, exclude_id_slot, n_slots_reserved)) {
         res.push_back(slot->id);
     }
 
@@ -1115,6 +1120,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
+                continue;
+            }
+
+            if (task.id_slot == -1 && is_reserved(slot, slots.size(), n_slots_reserved)) {
+                SLT_TRC(slot, "%s", " - skipping, slot is reserved\n");
                 continue;
             }
 
@@ -1171,7 +1181,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, 1, -1, n_slots_reserved);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];

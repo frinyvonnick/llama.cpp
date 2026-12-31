@@ -760,6 +760,7 @@ struct common_params {
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 
     float slot_prompt_similarity = 0.1f;
+    int32_t n_slots_reserved = 0; // the last slots only take the requests that ask for them by id_slot (Snotra, local)
 
     // batched-bench params
     bool is_pp_shared   = false;
